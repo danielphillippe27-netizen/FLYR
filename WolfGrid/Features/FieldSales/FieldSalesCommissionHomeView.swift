@@ -124,7 +124,7 @@ private struct CommissionHomeContent: View {
         VStack(alignment: .leading, spacing: 28) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(amount(d.daily_commission_minor, d, missing: d.daily_missing)).font(.title2.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
-                Text("DAILY EARNED").font(.system(size: 10, weight: .medium)).tracking(0.6).foregroundStyle(.secondary)
+                Text("ESTIMATED TODAY").font(.system(size: 10, weight: .medium)).tracking(0.6).foregroundStyle(.secondary)
                 Text("Estimated commission").font(.caption2).foregroundStyle(.secondary)
             }.accessibilityElement(children: .combine)
             VStack(alignment: .leading, spacing: 6) {
