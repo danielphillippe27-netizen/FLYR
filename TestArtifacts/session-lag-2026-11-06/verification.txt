@@ -1,0 +1,25 @@
+Session/map performance - November 6, 2026
+
+Implemented
+- Buffered townhome preparation follows the viewport and keeps complete sibling-unit and parcel relationships.
+- Geometry, decoded source objects, coverage and selection indexes are prepared in the background.
+- Card engagement uses identity-only links, avoiding geometry preparation for the entire farm.
+- GPS completion uses nearby spatial candidates with the existing exact containment, ambiguity, accuracy and dwell rules.
+- Identical building/parcel source inputs skip decode/encode work. Status signatures touch only rendered townhome units.
+- Route snapshot encoding runs on the database worker; durable accepted points and route gaps remain intact.
+- Removed repeated empty route-source submissions. Diagnostic durations use monotonic time.
+
+Validation
+173 selected shared map/edit/location/route/townhome regression tests passed, zero failures, on the latest source. The optimized Release build succeeded and was installed on the iPhone.
+
+A preceding optimized checkpoint passed the physical session walkthrough: usable map 3.538 seconds, Start handler to manager-active 133 ms, manager activation 99 ms, target mapping 745 ms with longest batch 1 ms, six drags with worst render callback interval 61.3 ms (1 of 91 intervals over 50 ms), house resolution 82 ms, local card data 17 ms. Its session was ended and simulated GPS reset.
+
+Those phone timings precede the final parcel-candidate, database-save and visible-status refinements. They are one run, not p95 estimates. House timing spans exclude complete touch-to-visible latency, and active-pan callback intervals are not GPU frame times.
+
+Current gate
+The wider online/offline/Campaign run encountered the sign-in screen before opening a map. The offline test restored connectivity. The run was stopped; a read-only UI inspection confirmed route.login. User sign-in was requested. Final-source device performance and offline/Campaign walkthroughs remain pending. The app was relaunched normally without the UI-test idle override.
+
+Remaining targets
+Consistent 1-second warm / 2-second cached cold opening, repeated percentile trials, and a 30-60-minute real GPS field walk remain unverified. No commit, push, TestFlight upload or App Store release was performed.
+
+See results.json and checkpoint-phone-timings.log for numeric evidence. Full diagnostic/test logs remain in /tmp.

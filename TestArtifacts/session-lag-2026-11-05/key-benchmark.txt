@@ -1,0 +1,2 @@
+Synthetic cache-key benchmark: 10000 home lookups, 100 boundary points, optimized host Swift
+before_ms=120.28266669949517 after_ms=0.4807499935850501 checksum=45200000

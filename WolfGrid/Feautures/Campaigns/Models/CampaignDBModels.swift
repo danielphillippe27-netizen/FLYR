@@ -322,6 +322,14 @@ enum AddressStatus: String, Codable, CaseIterable {
         }
     }
 
+    /// Exclusions are saved outcomes, but are not doors visited.
+    var countsAsSessionDoor: Bool {
+        switch self {
+        case .none, .untouched, .doNotKnock: return false
+        default: return true
+        }
+    }
+
     var countsAsSessionConversation: Bool {
         switch self {
         case .talked, .appointment, .futureSeller, .hotLead:

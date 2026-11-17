@@ -1,0 +1,53 @@
+{
+  "date": "2026-11-06",
+  "configuration": "Release -O + FARM_OPENING_PROBE",
+  "checkpoint_phone": {
+    "test_passed": true,
+    "map_opening_ms": 3538,
+    "start_handler_to_manager_active_ms": 133,
+    "manager_activation_ms": 99,
+    "target_mapping_ms": 745,
+    "longest_mapping_batch_ms": 1,
+    "house_resolution_ms": 82,
+    "house_local_data_ms": 17,
+    "active_pan_intervals": 91,
+    "active_pan_intervals_over_50ms": 1,
+    "active_pan_max_ms": [
+      39.241,
+      22.41,
+      19.159,
+      20.716,
+      61.302,
+      19.347
+    ],
+    "xcresult": "/tmp/wolfgrid-farm-perf-build/Logs/Test/Test-WolfGrid-2026.11.06_07-49-44--0500.xcresult",
+    "limitations": [
+      "One physical run; no p95 guarantee.",
+      "Render callback cadence during a native drag is not GPU frame time or initial touch latency.",
+      "House resolution and local data are separate spans, not full tap-to-visible latency.",
+      "This checkpoint precedes the final parcel-candidate, route-save, and visible-status refinements."
+    ]
+  },
+  "regressions": {
+    "executed": 173,
+    "failures": 0,
+    "log": "/tmp/wolfgrid-map-master-verified-unit.log",
+    "latest_refinements": "passed"
+  },
+  "current_device_gate": "Sign-in screen confirmed after relaunch. Waiting for user sign-in before retrying offline/Campaign tests.",
+  "release_status": "Local changes only. No commit, push, TestFlight upload or App Store release.",
+  "latest_build": {
+    "build_succeeded": true,
+    "configuration": "Release -O + FARM_OPENING_PROBE",
+    "log": "/tmp/wolfgrid-map-master-verified-device-build.log",
+    "installed_on_phone": true,
+    "physical_map_walkthrough": "pending sign-in"
+  },
+  "cleanup": {
+    "checkpoint_session_ended": true,
+    "mock_gps_reset": true,
+    "connectivity_restored": true,
+    "normal_app_relaunch_requested": true,
+    "normal_app_relaunch_succeeded": true
+  }
+}

@@ -143,7 +143,7 @@ struct SessionRecord: Codable {
             goalType: goalTypeValue,
             goalAmount: goal_amount ?? 0,
             pathCoordinates: decodedPathCoordinates(),
-            renderedPathSegments: nil,
+            renderedPathSegments: pathSegments,
             completedCount: doorsCount,
             conversationsCount: conversations,
             leadsCreatedCount: leadsCreated,
@@ -158,24 +158,23 @@ struct SessionRecord: Codable {
         decodedPathCoordinates()
     }
 
-    private func decodedPathCoordinates() -> [CLLocationCoordinate2D] {
-        if let coords = decodePathGeoJSON(path_geojson_normalized), !coords.isEmpty {
-            return coords
-        }
-        return decodePathGeoJSON(path_geojson) ?? []
+    var pathSegmentBreakIndices: Set<Int> {
+        decodedRoute?.breaks ?? []
     }
 
-    private func decodePathGeoJSON(_ json: String?) -> [CLLocationCoordinate2D]? {
-        guard let path_geojson = json,
-              let data = path_geojson.data(using: .utf8),
-              let line = try? JSONDecoder().decode(PathGeoJSON.self, from: data),
-              line.type.lowercased() == "linestring" else {
-            return nil
+    var pathSegments: [[CLLocationCoordinate2D]] {
+        SessionRouteGeometry.segments(pathCoordinates, breaks: pathSegmentBreakIndices)
+    }
+
+    private var decodedRoute: (coordinates: [CLLocationCoordinate2D], breaks: Set<Int>)? {
+        if let normalized = SessionRouteGeometry.decode(path_geojson_normalized), !normalized.coordinates.isEmpty {
+            return normalized
         }
-        return line.coordinates.compactMap { pair in
-            guard pair.count >= 2 else { return nil }
-            return CLLocationCoordinate2D(latitude: pair[1], longitude: pair[0])
-        }
+        return SessionRouteGeometry.decode(path_geojson)
+    }
+
+    private func decodedPathCoordinates() -> [CLLocationCoordinate2D] {
+        decodedRoute?.coordinates ?? []
     }
 
     enum CodingKeys: String, CodingKey {
@@ -213,11 +212,6 @@ struct SessionRecord: Codable {
         case conversations_per_door
         case leads_per_conversation
     }
-}
-
-private struct PathGeoJSON: Decodable {
-    let type: String
-    let coordinates: [[Double]]
 }
 
 /// Helper data structure for session summary display (Strava-style end session)

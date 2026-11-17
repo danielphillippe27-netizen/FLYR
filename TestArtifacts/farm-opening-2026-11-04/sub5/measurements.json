@@ -1,0 +1,86 @@
+{
+  "target": "Under 5 seconds from the in-app Farm map tap to a rendered map with saved house-number labels, completed initial preparation and no loading overlay.",
+  "status": "in progress",
+  "device": "iPhone 18 Pro Max / iOS 27.0.1",
+  "build": "Release optimization with FARM_OPENING_PROBE; no global DEBUG flag.",
+  "changes": [
+    "Warm revision-checked local records while Farm Details is visible.",
+    "Prepare complete townhouse overlays concurrently with the exact canonical tile comparison.",
+    "Keep Farm opening at street-level zoom; retain normal Campaign overview framing.",
+    "Capture an in-app render timestamp; retain XCTest wall duration separately.",
+    "Reuse a scoped compact index only while both metadata and geometry file identities remain unchanged; replacement/corruption regression checks passed.",
+    "Rasterize glyphs locally for offline label rendering.",
+    "Defer optional address discovery until a complete rendered frame.",
+    "Choose Farm opening coverage from its boundary and nearest saved address, rather than arbitrary first-building order."
+  ],
+  "regression_tests": {
+    "tests": 63,
+    "failures": 0,
+    "device": "physical phone",
+    "log": "/tmp/wolfgrid-sub5-physical-regressions.log",
+    "additional_log": "/tmp/wolfgrid-sub5-warm-index-run1.log"
+  },
+  "first_optimized_attempt": {
+    "result": "failed acceptance",
+    "offline": "No rendered number labels; recording confirms camera opened below the minimum number-label zoom.",
+    "online_automation_seconds": 12.322645291656954,
+    "online_buildings_visible_elapsed_ms": 4428,
+    "online_sources_ready_elapsed_ms": 3831,
+    "offline_sources_ready_elapsed_ms": 2696
+  },
+  "measurement_note": "Earlier 14\u201316 second figures were XCTest wall durations. The five-second target is measured inside the app from the actual tap through a rendered-feature query, including data readiness and visible numbers. Automation duration remains recorded separately.",
+  "attempts": [
+    {
+      "name": "warm-index-run1",
+      "measurements": [
+        {
+          "network": "offline",
+          "detail_seconds": 1.8595845000090776,
+          "native_map_seconds": 2.283,
+          "automation_seconds": 3.3933119166613324
+        },
+        {
+          "network": "online",
+          "detail_seconds": 1.834784500009846,
+          "native_map_seconds": 3.697,
+          "automation_seconds": 4.653529583330965
+        }
+      ],
+      "result": "passed",
+      "log": "/tmp/wolfgrid-sub5-warm-index-run1.log"
+    },
+    {
+      "name": "warm-index-run2",
+      "measurements": [
+        {
+          "network": "offline",
+          "detail_seconds": 1.8640862916654442,
+          "native_map_seconds": 3.292,
+          "automation_seconds": 5.390963791665854
+        },
+        {
+          "network": "online",
+          "detail_seconds": 1.8294631250028033,
+          "native_map_seconds": 5.903,
+          "automation_seconds": 6.328036041668383
+        }
+      ],
+      "result": "failed",
+      "log": "/tmp/wolfgrid-sub5-warm-index-run2.log"
+    },
+    {
+      "name": "complete-frame-run1",
+      "measurements": [
+        {
+          "network": "online",
+          "detail_seconds": 1.8234630416700384,
+          "native_map_seconds": 2.825,
+          "automation_seconds": 3.7736037083377596
+        }
+      ],
+      "result": "failed",
+      "log": "/tmp/wolfgrid-sub5-complete-frame-run1.log",
+      "offline_failure": "Opening camera centered on arbitrary first cached building at rural edge; no saved labels in viewport. Camera fix building."
+    }
+  ]
+}

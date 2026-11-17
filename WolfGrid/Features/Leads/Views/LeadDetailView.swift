@@ -66,7 +66,7 @@ struct LeadDetailView: View {
                     let saved = try await FieldLeadsService.shared.updateLead(updated)
                     onLeadUpdated?(saved)
                     return saved.id
-                })
+                }, recipientName: editableName)
                 addressSection
                 fieldNotesMetadataSection
                 if lead.qrCode != nil { qrSection }

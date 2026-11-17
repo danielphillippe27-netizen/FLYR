@@ -19,6 +19,32 @@ struct BusinessCardContent: Codable, Equatable {
 }
 struct BusinessCardProfile: Codable { let id: UUID; var content: BusinessCardContent; var published: Bool }
 struct BusinessCardProfileResponse: Codable { var profile: BusinessCardProfile? }
+
+private enum BusinessCardTextTemplate: String, CaseIterable, Identifiable {
+    case standard = "Standard"
+    case socials = "Connect on Socials"
+
+    static let preferenceKey = "businessCard.defaultTextTemplate"
+    var id: Self { self }
+
+    static func socialsMessage(recipientName: String) -> String {
+        let firstName = recipientName.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? "there"
+        return "Hey \(firstName), it was nice chatting with you! Below is my business card link so we can keep in touch! If you’re on social media, give me a follow from the card below 👇"
+    }
+}
+
+private struct BusinessCardTestText: Decodable, Identifiable {
+    let id = UUID()
+    let message: String
+    let phone: String
+
+    private enum CodingKeys: String, CodingKey { case message, phone }
+
+    var recipients: [String] {
+        guard BusinessCardRecipient.validPhone(phone) else { return [] }
+        return [phone.filter { $0.isNumber || $0 == "+" }]
+    }
+}
 struct BusinessCardShare: Codable, Identifiable {
     let id: UUID
     let url: String
@@ -78,6 +104,7 @@ struct BusinessCardActivityResponse: Codable {
 }
 struct BusinessCardEditorView: View {
     @StateObject private var editor = BusinessCardEditorStore.current()
+    @AppStorage(BusinessCardTextTemplate.preferenceKey) private var defaultTextTemplate = BusinessCardTextTemplate.standard
     @Environment(\.scenePhase) private var scenePhase
     @State private var editing: String? = nil
     @State private var selectedImage: PhotosPickerItem? = nil
@@ -88,6 +115,9 @@ struct BusinessCardEditorView: View {
     @State private var imageError: String? = nil
     @State private var imageToCrop: BusinessCardCropSelection?
     @State private var preparingImage = false
+    @State private var preparingTestText = false
+    @State private var testText: BusinessCardTestText?
+    @State private var testTextError: String?
     private var theme: BusinessCardContent.Theme { editor.card.theme ?? .init() }
     private var background: Color { Color(cardHex: theme.background) }
     private var foreground: Color { cardInk(theme.background) }
@@ -153,6 +183,33 @@ struct BusinessCardEditorView: View {
                         Button(editor.card.reviewUrl.isEmpty ? "Add review link" : "Read or leave a review") { editing = "Review" }.font(.caption)
                     }.padding(22)
                 }.disabled(!editor.loaded).foregroundStyle(foreground).background(background).clipShape(RoundedRectangle(cornerRadius: 24)).overlay(RoundedRectangle(cornerRadius: 24).stroke(.secondary.opacity(0.15)))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Default text template").font(.subheadline.weight(.semibold))
+                    Picker("Default text template", selection: $defaultTextTemplate) {
+                        ForEach(BusinessCardTextTemplate.allCases) { template in
+                            Text(template.rawValue).tag(template)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.bottom, 8)
+                    Button {
+                        Task { await prepareTestText() }
+                    } label: {
+                        HStack {
+                            if preparingTestText { ProgressView() }
+                            Label("Send test text", systemImage: "message")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!editor.loaded || !editor.published || preparingTestText)
+                    Text("Preview your card in Messages. The test link expires after 24 hours.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let testTextError {
+                        Text(testTextError).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Button { editing = "Colours" } label: { Label("Appearance · edit colours", systemImage: "paintpalette").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
                 Text("Your card publishes automatically when you save your details.").font(.caption).foregroundStyle(.secondary)
             }.padding(18)
@@ -202,8 +259,34 @@ struct BusinessCardEditorView: View {
             }
         }
         .alert("Image upload", isPresented: Binding(get:{imageError != nil},set:{if !$0 {imageError=nil}})) { Button("OK") {imageError=nil} } message: { Text(imageError ?? "") }
+        .sheet(item: $testText) { draft in
+            BusinessCardComposer(recipients: draft.recipients, message: draft.message) { result in
+                testText = nil
+                if result == .failed { testTextError = "The test text couldn’t be sent. Please try again." }
+            }
+        }
         .sheet(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } }), onDismiss: { editor.flush(); if let kind = pendingImageKind { imageKind=kind; pendingImageKind=nil; showImagePicker=true } }) {
             NavigationStack { Form { Section { saveStatus }; editingFields }.navigationTitle(editing ?? "Edit").toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { editing = nil } }; if editing == "Social links" { ToolbarItem(placement: .primaryAction) { EditButton() } } } }.presentationDetents([.medium,.large])
+        }
+    }
+    private func prepareTestText() async {
+        guard !preparingTestText else { return }
+        testTextError = nil
+        guard MFMessageComposeViewController.canSendText() else {
+            testTextError = "Open WolfGrid on an iPhone with Messages set up to send a test text."
+            return
+        }
+        guard NetworkMonitor.shared.isOnline else {
+            testTextError = "Reconnect to create a test link."
+            return
+        }
+        preparingTestText = true
+        defer { preparingTestText = false }
+        do {
+            try await editor.prepareForSharing()
+            testText = try await BusinessCardAPI.request("test-text", body: [:])
+        } catch {
+            testTextError = error.localizedDescription
         }
     }
     @ViewBuilder private var editingFields: some View {
@@ -305,10 +388,12 @@ struct BusinessCardSendView: View {
     var phone = ""
     var email = ""
     var saveLead: (() async throws -> UUID)? = nil
+    var recipientName = ""
     var networkingFirstName: String? = nil
     var compact = false
     var directText = false
     var onTextSent: (() -> Void)? = nil
+    @AppStorage(BusinessCardTextTemplate.preferenceKey) private var textTemplate = BusinessCardTextTemplate.standard
     @State private var customIntroduction = ""
     @Environment(\.colorScheme) private var colorScheme
     @State private var share: BusinessCardShare?
@@ -330,6 +415,9 @@ struct BusinessCardSendView: View {
     private var lastOpen: Date? { status.lastOpen }
     private var sent: Bool { status.sent }
     private var interactionCount: Int { status.interactionCount }
+    private var socialsIntroduction: String {
+        BusinessCardTextTemplate.socialsMessage(recipientName: networkingFirstName ?? recipientName)
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
@@ -337,11 +425,7 @@ struct BusinessCardSendView: View {
                 if let networkingFirstName {
                     customIntroduction = BusinessCardShare.networkingMessage(firstName: networkingFirstName)
                 }
-                if directText {
-                    Task { await prepare(.text) }
-                } else {
-                    showOptions = true
-                }
+                showOptions = true
             } label: {
                 if compact {
                     Text(busy ? "Preparing…" : "Send Business Card")
@@ -408,7 +492,7 @@ struct BusinessCardSendView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         if networkingFirstName != nil {
-                            Text("Message")
+                            Text("Standard message")
                                 .font(.subheadline.weight(.semibold))
                             TextField("Your message", text: $customIntroduction, axis: .vertical)
                                 .lineLimit(3...5)
@@ -420,10 +504,17 @@ struct BusinessCardSendView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        if BusinessCardRecipient.validPhone(phone), textTemplate == .socials {
+                            Text(socialsIntroduction)
+                                .font(.subheadline)
+                                .padding(.vertical, 4)
+                        }
                         option("Text", icon: "message", enabled: BusinessCardRecipient.validPhone(phone)) { await prepare(.text) }
-                        option("Email", icon: "envelope", enabled: BusinessCardRecipient.validEmail(email)) { await prepare(.email) }
-                        option("QR Code", icon: "qrcode") { await prepare(.qr) }
-                        option("Copy Link", icon: "link") { await prepare(nil) }
+                        if !directText {
+                            option("Email", icon: "envelope", enabled: BusinessCardRecipient.validEmail(email)) { await prepare(.email) }
+                            option("QR Code", icon: "qrcode") { await prepare(.qr) }
+                            option("Copy Link", icon: "link") { await prepare(nil) }
+                        }
                         if busy { ProgressView("Preparing card…") }
                         if !message.isEmpty { Text(message).font(.caption).foregroundStyle(.secondary) }
                     }
@@ -431,9 +522,26 @@ struct BusinessCardSendView: View {
                 }
                 .navigationTitle("Send Business Card")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showOptions = false }.disabled(busy) } }
+                .toolbar {
+                    if BusinessCardRecipient.validPhone(phone) {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Menu("Templates") {
+                                Picker("Text template", selection: $textTemplate) {
+                                    ForEach(BusinessCardTextTemplate.allCases) { template in
+                                        Text(template.rawValue).tag(template)
+                                    }
+                                }
+                            }
+                            .accessibilityValue(textTemplate.rawValue)
+                            .disabled(busy)
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showOptions = false }.disabled(busy)
+                    }
+                }
             }
-            .presentationDetents(networkingFirstName == nil ? [.medium] : [.medium, .large])
+            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .interactiveDismissDisabled(busy)
         }
@@ -446,7 +554,7 @@ struct BusinessCardSendView: View {
             if let share {
                 switch selected {
                 case .text:
-                    BusinessCardComposer(share: share) { result in
+                    BusinessCardComposer(recipients: [share.phone], message: share.message) { result in
                         complete(share, type: result == .sent ? "composer_sent" : result == .cancelled ? "composer_cancelled" : "composer_failed")
                     }
                 case .email:
@@ -484,8 +592,12 @@ struct BusinessCardSendView: View {
         }.disabled(busy || !enabled).tint(ink)
     }
     private func prepare(_ selected: Channel?) async {
+        guard !busy else { return }
         guard NetworkMonitor.shared.isOnline else { message = "Reconnect and let this lead sync before sending."; return }
-        if selected == .text && !MFMessageComposeViewController.canSendText() { message = "Text messaging is unavailable on this device. Use QR Code or Copy Link."; return }
+        if selected == .text && !MFMessageComposeViewController.canSendText() {
+            message = directText ? "Text messaging is unavailable on this device." : "Text messaging is unavailable on this device. Use QR Code or Copy Link."
+            return
+        }
         if selected == .email && !MFMailComposeViewController.canSendMail() { message = "Set up Mail on this device, or use Copy Link."; return }
         busy = true; message = ""; defer { busy = false }
         do {
@@ -496,10 +608,14 @@ struct BusinessCardSendView: View {
             var body: [String: Any] = ["contactId": id.uuidString, "idempotencyKey": pendingKey.uuidString]
             if let addressID { body["addressId"] = addressID.uuidString }
             let value: BusinessCardShare = try await BusinessCardAPI.request("shares", body: body)
-            share = networkingFirstName == nil ? value : value.withMessage(customIntroduction)
+            if selected == .text && textTemplate == .socials {
+                share = value.withMessage(socialsIntroduction)
+            } else {
+                share = networkingFirstName == nil ? value : value.withMessage(customIntroduction)
+            }
             if let selected {
                 if selected == .qr { linkStatus = "Business Card QR ready" }
-                if directText { channel = selected } else { pendingChannel = selected }
+                pendingChannel = selected
             } else {
                 UIPasteboard.general.string = value.url
                 linkStatus = "Business Card link copied"
@@ -558,9 +674,17 @@ extension Notification.Name {
     static let businessCardEngagementChanged = Notification.Name("businessCardEngagementChanged")
 }
 private struct BusinessCardComposer: UIViewControllerRepresentable {
-    let share: BusinessCardShare; let completion: (MessageComposeResult) -> Void
+    let recipients: [String]
+    let message: String
+    let completion: (MessageComposeResult) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(completion) }
-    func makeUIViewController(context: Context) -> MFMessageComposeViewController { let controller = MFMessageComposeViewController(); controller.recipients = [share.phone]; controller.body = share.message; controller.messageComposeDelegate = context.coordinator; return controller }
+    func makeUIViewController(context: Context) -> MFMessageComposeViewController {
+        let controller = MFMessageComposeViewController()
+        controller.recipients = recipients
+        controller.body = message
+        controller.messageComposeDelegate = context.coordinator
+        return controller
+    }
     func updateUIViewController(_ uiViewController: MFMessageComposeViewController, context: Context) {}
     final class Coordinator: NSObject, MFMessageComposeViewControllerDelegate { let completion: (MessageComposeResult) -> Void; init(_ completion: @escaping (MessageComposeResult) -> Void) { self.completion = completion }; func messageComposeViewController(_ controller: MFMessageComposeViewController, didFinishWith result: MessageComposeResult) { completion(result) } }
 }

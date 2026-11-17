@@ -41,7 +41,7 @@ struct CreateFarmView: View {
                 DatePicker("End Date", selection: $viewModel.endDate, displayedComponents: .date)
             }
             
-            Section("Cycle Workload") {
+            Section("Home target") {
                 Picker("Target Homes Per Cycle", selection: $viewModel.frequency) {
                     ForEach([100, 250, 500, 750, 1000], id: \.self) { count in
                         Text("\(count)").tag(count)

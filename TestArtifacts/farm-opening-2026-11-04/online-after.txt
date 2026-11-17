@@ -1,0 +1,1 @@
+FARM_OPEN network=online detail_seconds=1.9623915000120178 map_seconds=15.431160458334489

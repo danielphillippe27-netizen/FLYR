@@ -3,6 +3,7 @@ import CoreLocation
 import Combine
 import Supabase
 import UIKit
+import OSLog
 
 enum SessionMode: String, Codable {
     case doorKnocking = "door_knocking"
@@ -85,6 +86,11 @@ struct SessionParcelAutoCompleteTarget {
     func contains(_ coordinate: CLLocationCoordinate2D) -> Bool {
         guard CLLocationCoordinate2DIsValid(coordinate), bbox.contains(coordinate) else { return false }
         return rings.contains { Self.ringContains(coordinate, ring: $0) }
+    }
+
+    var spatialBounds: SessionMapBounds? {
+        SessionMapBounds(west: bbox.minLongitude, south: bbox.minLatitude,
+            east: bbox.maxLongitude, north: bbox.maxLatitude)
     }
 
     private static func coordinates(from ring: [[Double]]) -> [CLLocationCoordinate2D] {
@@ -200,7 +206,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             case let .campaignNotProvisioned(_, reason):
                 return reason
             case .offlineDownloadRequired:
-                return "This campaign must be downloaded to your phone before starting a session. Connect to the internet and try again."
+                return "Download this area to your phone before starting a session. If the download is in progress, try again when it finishes."
             case let .phaseFailure(phase, underlying):
                 return "\(phase.rawValue) failed: \(underlying.localizedDescription)"
             }
@@ -227,6 +233,18 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var goalAmount: Int = 0
     @Published var gpsEnabled = UserDefaults.standard.object(forKey: "session_gps_enabled") as? Bool ?? true
     @Published var currentLocation: CLLocation?
+    @Published private(set) var locationQuality: SessionLocationPipeline.Quality = .searching
+    private var locationPipeline = SessionLocationPipeline()
+    private var isTrackingLocation = false
+    private var locationPipelineSessionId: UUID?
+    private var locationUpdatesStartedAt = Date.distantPast
+    private var locationPersistenceTask: Task<Void, Never>?
+    private var locationPublishTask: Task<Void, Never>?
+    private var locationGeneration = UUID()
+    private var preciseLocationRequestInFlight = false
+    private let gpsLogger = Logger(subsystem: "com.wolfgrid.ios", category: "GPSQuality")
+    private var lastGPSDiagnosticAt = Date.distantPast
+    private var lastGPSDiagnosticQuality: SessionLocationPipeline.Quality?
     @Published var currentHeading: CLLocationDirection = 0
     @Published private(set) var headingState: MapHeadingState = .unavailable
     @Published private(set) var headingPresentationState: MapHeadingPresentationState = .unavailable
@@ -258,7 +276,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     static let staleActiveSessionThreshold: TimeInterval = 6 * 3600
     @Published var sessionId: UUID?
     @Published private(set) var activeSharedLiveSessionId: UUID?
-    @Published var targetBuildings: [String] = [] // gers_ids
+    @Published var targetBuildings: [String] = [] { didSet { autoCompleteCentroidIndex = nil } } // gers_ids
     @Published var completedBuildings: Set<String> = []
     @Published private(set) var pendingVisitedTargets: Set<String> = []
     @Published private(set) var confirmedVisitedTargets: Set<String> = []
@@ -279,7 +297,8 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var showBackgroundLocationUpgradePrompt = false
 
     /// Centroids for auto-complete: gers_id -> location. Set when starting building session.
-    var buildingCentroids: [String: CLLocation] = [:]
+    var buildingCentroids: [String: CLLocation] = [:] { didSet { autoCompleteCentroidIndex = nil } }
+    private var autoCompleteCentroidIndex: SessionMapSpatialIndex<(String, CLLocation)>?
 
     /// Resolves an auto-completed target that has no linked campaign address yet.
     var unlinkedTargetAddressResolver: ((String, CLLocation, AddressStatus) async throws -> [UUID])?
@@ -322,10 +341,11 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     var autoCompleteThresholdMeters: Double = 15.0
-    var autoCompleteDwellSeconds: Double = 5.0
+    var autoCompleteDwellSeconds = AutoRecordEvidence.defaultDwellSeconds
     var autoCompleteMaxSpeedMPS: Double = 2.5
     var autoCompleteRequiredAccuracyMeters: Double = 25.0
     private var dwellTracker: [String: DwellState] = [:]
+    private var autoRecordEvidence = AutoRecordEvidence()
     private var autoCompleteDwellTask: Task<Void, Never>?
     private var lastAutoCompleteTime: Date?
     private let autoCompleteDebounceSeconds: Double = 3.0
@@ -344,26 +364,6 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let inactivityMinimumMovementMeters: Double = 20
     private let inactivityStorageKey = "activeSessionMovement"
     private let minPathMovementMeters: Double = 3.0
-    private let maxHorizontalAccuracy: Double = 15.0
-    private let minSpeed: Double = 0.2
-    private let stationarySpeedThreshold: Double = 0.4
-    private let stationaryMovementMeters: Double = 8.0
-    /// Scale factor for GPS uncertainty when user appears stationary.
-    private let stationaryAccuracyMultiplier: Double = 0.9
-    /// Require a minimum implied speed before accepting "stationary" movement to suppress slow drift.
-    private let stationaryMinImpliedSpeedMPS: Double = 0.55
-    private let maxTimeGapSeconds: Double = 15.0
-    private let maxTimeGapDistanceMeters: Double = 30.0
-    private lazy var sessionGPSFilter = SessionGPSFilter(
-        minPathMovementMeters: minPathMovementMeters,
-        maxHorizontalAccuracy: maxHorizontalAccuracy,
-        minSpeed: minSpeed,
-        stationarySpeedThreshold: stationarySpeedThreshold,
-        stationaryMovementMeters: stationaryMovementMeters,
-        stationaryAccuracyMultiplier: stationaryAccuracyMultiplier,
-        stationaryMinImpliedSpeedMPS: stationaryMinImpliedSpeedMPS,
-        maxImpliedSpeedMPS: 10.0
-    )
     private var segmentBreaks: Set<Int> = []
     private var lastSimplifiedCount: Int = 0
     private var cachedSimplifiedPath: [[CLLocationCoordinate2D]] = []
@@ -394,7 +394,10 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var pendingEventQueue: [PendingSessionEvent] = []
     private var targetAddressIdsByTargetId: [String: [UUID]] = [:]
     private var targetBuildingIdsByTargetId: [String: String] = [:]
-    private var parcelAutoCompleteTargets: [SessionParcelAutoCompleteTarget] = []
+    private var parcelAutoCompleteTargets: [SessionParcelAutoCompleteTarget] = [] {
+        didSet { parcelAutoCompleteIndex = nil }
+    }
+    private var parcelAutoCompleteIndex: SessionMapSpatialIndex<SessionParcelAutoCompleteTarget>?
     private var inFlightVisitConfirmationTasks: [String: Task<Void, Never>] = [:]
     private var progressSyncer = SessionProgressSyncer()
     private let liveActivityManager = SessionLiveActivityManager.shared
@@ -436,7 +439,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         locationManager.activityType = .fitness
-        locationManager.distanceFilter = 2.0
+        locationManager.distanceFilter = kCLDistanceFilterNone
         locationManager.pausesLocationUpdatesAutomatically = false
         locationManager.allowsBackgroundLocationUpdates = true
         if #available(iOS 11.0, *) {
@@ -520,11 +523,76 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     private func startLocationUpdatesIfAuthorized() {
-        guard gpsEnabled else { return }
+        guard gpsEnabled, !isPaused, !isDemoSession else { return }
         let status = locationManager.authorizationStatus
         guard status == .authorizedWhenInUse || status == .authorizedAlways else { return }
+        if !isTrackingLocation || locationPipelineSessionId != sessionId {
+            locationPipeline.reset()
+            locationPipelineSessionId = sessionId
+            locationUpdatesStartedAt = Date()
+            locationGeneration = UUID()
+            locationPublishTask?.cancel()
+            locationPublishTask = nil
+            currentLocation = nil
+            resetAutoCompleteDwell()
+        }
+        isTrackingLocation = true
+        refreshLocationQuality()
         locationManager.startUpdatingLocation()
         headingManager.start()
+    }
+
+    private func stopLocationUpdates() {
+        locationManager.stopUpdatingLocation()
+        isTrackingLocation = false
+        locationGeneration = UUID()
+        locationPublishTask?.cancel()
+        locationPublishTask = nil
+        locationPipeline.reset()
+        if !isDemoSession { currentLocation = nil }
+        locationQuality = .searching
+        resetAutoCompleteDwell()
+    }
+
+    private func refreshLocationQuality(now: Date = Date()) {
+        guard isTrackingLocation, !isDemoSession else { return }
+        locationPipeline.refresh(now: now, precise: locationManager.accuracyAuthorization == .fullAccuracy)
+        locationQuality = locationPipeline.quality
+        locationError = locationQuality.message
+        if locationPipeline.displayLocation == nil {
+            currentLocation = nil
+            refreshHeadingPresentation(using: nil)
+            resetAutoCompleteDwell()
+        }
+        logGPSQualityIfNeeded()
+    }
+
+    /// Field diagnostics intentionally contain no coordinates, addresses or user IDs.
+    private func logGPSQualityIfNeeded() {
+        guard isTrackingLocation,
+              locationQuality != lastGPSDiagnosticQuality || Date().timeIntervalSince(lastGPSDiagnosticAt) >= 30 else { return }
+        lastGPSDiagnosticAt = Date()
+        lastGPSDiagnosticQuality = locationQuality
+        let quality = String(describing: locationQuality)
+        let accepted = locationPipeline.acceptedCount
+        let rejected = locationPipeline.rejectionCounts.map { "\($0.key.rawValue)=\($0.value)" }.sorted().joined(separator: ",")
+        let accuracy = locationPipeline.latestRaw?.horizontalAccuracy ?? -1
+        gpsLogger.info("quality=\(quality, privacy: .public) accuracyMeters=\(accuracy, privacy: .public) accepted=\(accepted, privacy: .public) rejected=\(rejected, privacy: .public)")
+    }
+
+    /// Invoked by the visible Precise Location action, so the system prompt has context.
+    func requestPreciseLocation() {
+        guard !preciseLocationRequestInFlight,
+              locationManager.accuracyAuthorization == .reducedAccuracy,
+              UIApplication.shared.applicationState == .active else { return }
+        preciseLocationRequestInFlight = true
+        locationManager.requestTemporaryFullAccuracyAuthorization(withPurposeKey: "WalkingSession") { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.preciseLocationRequestInFlight = false
+                self.refreshLocationQuality()
+            }
+        }
     }
 
     var locationAuthorizationStatus: CLAuthorizationStatus {
@@ -636,6 +704,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     @objc private func handleElapsedTimerTick() {
+        refreshLocationQuality()
         guard startTime != nil else { return }
         if endIfInactive() { return }
         if sessionId != nil && isPaused {
@@ -994,7 +1063,8 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             currentWaypointIndex: currentWaypointIndex,
             completedWaypointIds: completedWaypoints.map(\.uuidString).sorted(),
             activeSecondsAccumulator: activeSeconds.map(Double.init) ?? currentActiveElapsedTime(),
-            elapsedTime: activeSeconds.map(Double.init) ?? elapsedTime
+            elapsedTime: activeSeconds.map(Double.init) ?? elapsedTime,
+            segmentBreakIndices: segmentBreaks.sorted()
         )
     }
 
@@ -1072,7 +1142,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         await sessionRepository.updateSessionProgress(
             id: sessionId,
             distanceMeters: distanceMeters,
-            pathGeoJSON: coordinatesToGeoJSON(pathCoordinates),
+            pathGeoJSON: nil,
             pathGeoJSONNormalized: pathGeoJSONNormalized,
             completedCount: completedCount,
             flyersDelivered: leaderboardFlyersDelivered,
@@ -1083,7 +1153,9 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             activeSeconds: activeSeconds,
             isPaused: isPaused,
             state: makeOfflineSessionStateSnapshot(activeSeconds: activeSeconds),
-            status: isPaused ? "paused" : "active"
+            status: isPaused ? "paused" : "active",
+            pathCoordinates: pathCoordinates,
+            segmentBreaks: segmentBreaks
         )
     }
 
@@ -1152,7 +1224,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         pathCoordinates = snapshot.points.filter(\.accepted).map(\.coordinate)
         distanceMeters = snapshot.distanceMeters
         lastLocation = nil
-        segmentBreaks = []
+        segmentBreaks = Set((snapshot.state?.segmentBreakIndices ?? []).filter { $0 > 0 && $0 < pathCoordinates.count })
         lastSimplifiedCount = 0
         cachedSimplifiedPath = []
         sessionRestoredThisLaunch = true
@@ -1500,7 +1572,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             // Keep the physical phone's GPS from replacing the injected campaign
             // location while exercising the real dwell and completion pipeline.
             session.locationManager.delegate = nil
-            session.locationManager.stopUpdatingLocation()
+            session.stopLocationUpdates()
             session.isDemoSession = true
             session.sessionId = UUID()
             session.isActive = true
@@ -1532,7 +1604,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             session.currentLocation = location
             await session.checkAutoComplete(location: location)
             guard session.confirmedVisitedTargets.isEmpty else { throw VerificationFailure.incorrectTarget }
-            try await Task.sleep(for: .seconds(5.2))
+            try await Task.sleep(for: .seconds(session.autoCompleteDwellSeconds + 0.2))
             await session.checkAutoComplete(location: location)
             print("CANONICAL_AUTORECORD_DIAGNOSTIC parcel=\(useParcel) expectedAddress=\(addressId.uuidString.lowercased()) expectedBuilding=\(id.lowercased()) addresses=\(session.confirmedVisitedAddressIds) buildings=\(session.confirmedVisitedBuildingIds) targets=\(session.confirmedVisitedTargets) dwell=\(session.dwellTracker.mapValues { Date().timeIntervalSince($0.enteredAt) }) delay=\(session.autoCompleteDwellSeconds) last=\(String(describing: session.lastAutoCompleteTime)) pending=\(session.pendingVisitedTargets) failures=\(session.failedVisitedTargets)")
             guard session.confirmedVisitedAddressIds == [addressId.uuidString.lowercased()],
@@ -1786,11 +1858,17 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         // Claim the start before any suspension so another caller cannot pass the guard.
         startInFlightCampaignId = campaignId
         defer { startInFlightCampaignId = nil }
-        guard await CampaignDownloadService.shared.ensureAvailableOffline(campaignId: campaignId.uuidString) else {
+        let offlineReady = if farmExecutionContext != nil {
+            await CampaignDownloadService.shared.prepareFarmSession(campaignId: campaignId.uuidString)
+        } else {
+            await CampaignDownloadService.shared.ensureAvailableOffline(campaignId: campaignId.uuidString)
+        }
+        try Task.checkCancellation()
+        guard offlineReady else {
             trace.end(status: "offline_download_required")
             throw SessionStartError.offlineDownloadRequired
         }
-        if !skipProvisionGate,
+        if farmExecutionContext == nil, !skipProvisionGate,
            let blockReason = await CampaignsAPI.shared.sessionStartBlockReason(campaignId: campaignId) {
             trace.end(status: "campaign_blocked", fields: [
                 "reason": blockReason
@@ -2233,7 +2311,8 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     func markUndoLocallyAfterPersistedOutcome(_ targetId: String) async {
-        _ = await applyLocalUndoState(targetId)
+        guard await applyLocalUndoState(targetId) else { return }
+        await queueProgressSync(force: true)
     }
 
     private func appendShareCardDoorPin(_ coordinate: CLLocationCoordinate2D?) {
@@ -2448,16 +2527,37 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         await enqueueSessionProgressOutbox(sessionId: sid, activeSeconds: Int(elapsedTime))
     }
 
-    func reconcileVisitedAddressMetric(addressId: UUID, status: AddressStatus) {
+    func trackedOutcome(for addressId: UUID) -> AddressStatus {
+        guard trackedVisitedAddressIds.contains(normalizeAddressKey(addressId)) else { return .untouched }
+        if appointmentAddressIds.contains(addressId) { return .appointment }
+        if conversationAddressIds.contains(addressId) { return .talked }
+        return .delivered
+    }
+
+    func reconcileVisitedAddressMetric(addressId: UUID, status: AddressStatus, restoringOutcome: Bool = false) {
         let addressKey = normalizeAddressKey(addressId)
-        if status == .none || status == .untouched {
-            trackedVisitedAddressIds.remove(addressKey)
-        } else {
+        let previousConversations = conversationsHad
+        let previousAppointments = appointmentsSet
+        if status.countsAsSessionDoor {
             trackedVisitedAddressIds.insert(addressKey)
+        } else {
+            trackedVisitedAddressIds.remove(addressKey)
+        }
+        if !status.countsAsSessionDoor || (restoringOutcome && !status.countsAsSessionConversation) {
+            if conversationAddressIds.remove(addressId) != nil {
+                conversationsHad = max(0, conversationsHad - 1)
+            }
+        }
+        if !status.countsAsSessionDoor || (restoringOutcome && !status.countsAsSessionAppointment) {
+            if appointmentAddressIds.remove(addressId) != nil {
+                appointmentsSet = max(0, appointmentsSet - 1)
+            }
         }
 
         let nextCount = anonymousDoorHitCount + trackedVisitedAddressIds.count
-        guard nextCount != addressesMarkedDelivered else { return }
+        guard nextCount != addressesMarkedDelivered ||
+                previousConversations != conversationsHad ||
+                previousAppointments != appointmentsSet else { return }
         addressesMarkedDelivered = nextCount
         if sessionMode == .flyer {
             flyersDelivered = nextCount
@@ -2575,14 +2675,14 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     func undoCompletion(_ buildingId: String) async throws {
         guard await applyLocalUndoState(buildingId) else { return }
         guard !isDemoSession else { return }
-        guard let sid = sessionId, let loc = currentLocation else { return }
+        guard let sid = sessionId else { return }
         if let campaignId {
             await enqueueSessionEvent(
                 sessionId: sid,
                 campaignId: campaignId,
                 buildingId: buildingId,
                 eventType: .completionUndone,
-                location: loc
+                location: currentLocation
             )
         }
         await persistLocalActiveSessionSnapshot()
@@ -2662,7 +2762,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             restoreMovementTracking(sessionId: sid, startedAt: session.start_time, fallback: nil)
             pathCoordinates = session.pathCoordinates
             lastLocation = nil
-            segmentBreaks = []
+            segmentBreaks = session.pathSegmentBreakIndices
             lastSimplifiedCount = 0
             cachedSimplifiedPath = []
             conversationAddressIds = []
@@ -2757,7 +2857,8 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         sessionEndError = nil
         defer { isEndingSession = false }
 
-        locationManager.stopUpdatingLocation()
+        stopLocationUpdates()
+        await locationPersistenceTask?.value
         headingManager.stop(reset: true)
         timer?.invalidate()
         timer = nil
@@ -2948,10 +3049,11 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         resetAutoCompleteDwell()
         pauseStartTime = Date()
         elapsedTime = activeSecondsAccumulator
-        locationManager.stopUpdatingLocation()
+        let pausedLocation = currentLocation
+        stopLocationUpdates()
         headingManager.stop(reset: true)
-        await publishTeamLivePresence(location: currentLocation, isPaused: true, force: true)
-        await sharedLiveCanvassingService.publishPresence(location: currentLocation, isPaused: true, force: true)
+        await publishTeamLivePresence(location: pausedLocation, isPaused: true, force: true)
+        await sharedLiveCanvassingService.publishPresence(location: pausedLocation, isPaused: true, force: true)
         guard !isDemoSession else {
             await syncLiveActivity(forceStart: false)
             return
@@ -2965,7 +3067,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                 campaignId: campaignId,
                 buildingId: nil,
                 eventType: .sessionPaused,
-                location: currentLocation
+                location: pausedLocation
             )
         }
         await syncLiveActivity(forceStart: false)
@@ -3020,7 +3122,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         if enabled {
             if isActive && !isPaused { requestAuthorizationAndStartLocation(for: sessionMode) }
         } else {
-            locationManager.stopUpdatingLocation()
+            stopLocationUpdates()
             headingManager.stop(reset: true)
             currentLocation = nil
             lastLocation = nil
@@ -3076,7 +3178,9 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             endInFlightSessionId = nil
         }
 
-        locationManager.stopUpdatingLocation()
+        let endingLocation = currentLocation
+        stopLocationUpdates()
+        await locationPersistenceTask?.value
         resetAutoCompleteDwell()
         headingManager.stop(reset: true)
         timer?.invalidate()
@@ -3098,7 +3202,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
         let finalCampaignId = campaignId
         let finalUserId = AuthManager.shared.user?.id
-        let finalLocation = currentLocation
+        let finalLocation = endingLocation
         let finalDistanceMeters = distanceMeters
         let finalElapsedTime = elapsedTime
         let activeSecs = Int(finalElapsedTime)
@@ -3380,10 +3484,23 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         flyerCentroids = centroids
     }
 
-    private func checkAutoComplete(location: CLLocation) async {
+    private func checkAutoComplete(location suppliedLocation: CLLocation) async {
         guard !isMapEditing else { return }
         guard sessionId != nil, isActive, !isPaused else { return }
         guard autoCompleteEnabled else { return }
+        guard let location = isDemoSession ? suppliedLocation : trustedLocationForVisits else {
+            resetAutoCompleteDwell()
+            return
+        }
+        if !isDemoSession {
+            guard locationManager.accuracyAuthorization == .fullAccuracy,
+                  locationQuality == .tracking,
+                  SessionLocationPipeline.isFresh(location),
+                  location.horizontalAccuracy <= SessionLocationPipeline.maximumRecordingAccuracy else {
+                resetAutoCompleteDwell()
+                return
+            }
+        }
         if let lastTime = lastAutoCompleteTime, Date().timeIntervalSince(lastTime) < autoCompleteDebounceSeconds {
             return
         }
@@ -3428,8 +3545,13 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     func parcelAutoCompleteTarget(containing coordinate: CLLocationCoordinate2D) -> SessionParcelAutoCompleteTarget? {
-        let matches = parcelAutoCompleteTargets.filter { target in
-            !effectiveVisitedTargets().contains(normalizeVisitKey(target.targetId)) &&
+        guard let bounds = SessionMapBounds.around(coordinate, meters: 0) else { return nil }
+        if parcelAutoCompleteIndex == nil {
+            parcelAutoCompleteIndex = SessionMapSpatialIndex(parcelAutoCompleteTargets, bounds: \.spatialBounds)
+        }
+        let visited = effectiveVisitedTargets()
+        let matches = (parcelAutoCompleteIndex?.matching(bounds) ?? []).filter { target in
+            !visited.contains(normalizeVisitKey(target.targetId)) &&
                 target.contains(coordinate)
         }
         let uniqueTargetIds = Set(matches.map { normalizeVisitKey($0.targetId) })
@@ -3453,9 +3575,14 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
            activeDwell.buildingId != targetId {
             resetAutoCompleteDwell()
         }
+        let hasEvidence = isDemoSession || autoRecordEvidence.observe(
+            sessionId: sessionId, targetId: targetId, location: location,
+            dwellSeconds: autoCompleteDwellSeconds
+        )
         if let dwellState = dwellTracker[targetId] {
             let dwellTime = now.timeIntervalSince(dwellState.enteredAt)
-            if dwellTime >= autoCompleteDwellSeconds {
+            if dwellTime >= autoCompleteDwellSeconds && hasEvidence {
+                if !isDemoSession { autoRecordEvidence.didComplete(at: location) }
                 lastAutoCompleteTime = now
                 resetAutoCompleteDwell()
                 dwellCompletionCount += 1
@@ -3478,9 +3605,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
     }
 
-    /// Core Location may not emit another sample while the user is standing still at a door
-    /// because `distanceFilter` is non-zero. Recheck at the dwell deadline so a stationary
-    /// visit can complete without requiring GPS drift or artificial movement.
+    /// Recheck the deadline, but only distinct GPS fixes can establish visit evidence.
     private func scheduleAutoCompleteDwellCheck(targetId: String, fallbackLocation: CLLocation) {
         autoCompleteDwellTask?.cancel()
         let delay = max(autoCompleteDwellSeconds, 0)
@@ -3489,7 +3614,12 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             guard !Task.isCancelled,
                   let self,
                   self.dwellTracker[targetId] != nil else { return }
-            await self.checkAutoComplete(location: self.currentLocation ?? fallbackLocation)
+            guard let location = self.isDemoSession ? (self.currentLocation ?? fallbackLocation) : self.locationPipeline.latestRaw,
+                  self.isDemoSession || SessionLocationPipeline.isFresh(location) else {
+                self.resetAutoCompleteDwell()
+                return
+            }
+            await self.checkAutoComplete(location: location)
         }
     }
 
@@ -3497,6 +3627,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         autoCompleteDwellTask?.cancel()
         autoCompleteDwellTask = nil
         dwellTracker = [:]
+        autoRecordEvidence.resetDwell()
     }
 
     private func adaptiveAutoCompleteThresholdMeters(for location: CLLocation) -> Double {
@@ -3508,12 +3639,18 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     private func findNearestIncompleteBuilding(from location: CLLocation) -> (buildingId: String, centroid: CLLocation)? {
-        let incomplete = targetBuildings.filter { !effectiveVisitedTargets().contains($0.lowercased()) }
-        guard !incomplete.isEmpty else { return nil }
+        guard let bounds = SessionMapBounds.around(location.coordinate, meters: adaptiveAutoCompleteThresholdMeters(for: location)) else { return nil }
+        if autoCompleteCentroidIndex == nil {
+            let entries = targetBuildings.compactMap { id -> (String, CLLocation)? in
+                guard let point = buildingCentroids[normalizeVisitKey(id)] ?? buildingCentroids[id] else { return nil }
+                return (id, point)
+            }
+            autoCompleteCentroidIndex = SessionMapSpatialIndex(entries) { SessionMapBounds.around($0.1.coordinate, meters: 0) }
+        }
+        let visited = effectiveVisitedTargets()
         var best: (String, CLLocation)?
         var bestDistance: Double = .infinity
-        for gersId in incomplete {
-            guard let centroid = buildingCentroids[normalizeVisitKey(gersId)] ?? buildingCentroids[gersId] else { continue }
+        for (gersId, centroid) in autoCompleteCentroidIndex?.matching(bounds) ?? [] where !visited.contains(gersId.lowercased()) {
             let d = location.distance(from: centroid)
             if d < bestDistance {
                 bestDistance = d
@@ -3531,7 +3668,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             }
             return
         }
-        locationManager.stopUpdatingLocation()
+        stopLocationUpdates()
         headingManager.stop(reset: true)
         timer?.invalidate()
         timer = nil
@@ -3583,77 +3720,92 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     // MARK: - CLLocationManagerDelegate
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard gpsEnabled, let location = locations.last else { return }
-
-        guard sessionId != nil else {
-            Task { @MainActor in
-                currentLocation = location
-                refreshHeadingPresentation(using: location)
-            }
-            return
-        }
-
-        if endIfInactive() { return }
-        recordMeaningfulMovement(location)
-
-        let secondaryRejectionReason = sessionGPSFilter.rejectionReason(
-            location: location,
-            previous: lastLocation,
-            isProMode: false
-        )
-        guard secondaryRejectionReason == nil else {
-            Task { @MainActor in
-                recordRejectedPoint(secondaryRejectionReason ?? .tooClose, location: location)
-            }
-            Task { @MainActor in
-                currentLocation = location
-                refreshHeadingPresentation(using: location)
-                if autoCompleteEnabled, sessionMode == .doorKnocking {
-                    await checkAutoComplete(location: location)
+        guard gpsEnabled, isTrackingLocation, !isPaused, !isDemoSession, !isEndingSession else { return }
+        if sessionId != nil && endIfInactive() { return }
+        let now = Date()
+        // Core Location can deliver a batch. Preserve chronological evidence and never
+        // let an old callback from before pause/resume become a new live position.
+        for location in locations.sorted(by: { $0.timestamp < $1.timestamp }) {
+            guard location.timestamp >= locationUpdatesStartedAt else { continue }
+            let result = locationPipeline.process(location, now: now,
+                precise: manager.accuracyAuthorization == .fullAccuracy)
+            locationQuality = locationPipeline.quality
+            locationError = locationQuality.message
+            switch result {
+            case .rejected(let reason):
+                if reason != .outOfOrder && reason != .stale { resetAutoCompleteDwell() }
+                if locationPipeline.displayLocation == nil { currentLocation = nil }
+                recordRejectedPoint(reason == .jump ? .tooFast : .poorAccuracy, location: nil)
+            case .accepted(let update):
+                // Commit UI and trail state synchronously, before network/disk awaits.
+                currentLocation = update.display
+                refreshHeadingPresentation(using: update.raw)
+                guard let sid = sessionId else { continue }
+                recordMeaningfulMovement(update.raw)
+                if let point = update.trackPoint {
+                    if update.startsNewSegment && !pathCoordinates.isEmpty {
+                        segmentBreaks.insert(pathCoordinates.count)
+                    }
+                    pathCoordinates.append(point.coordinate)
+                    distanceMeters += update.addedDistance
+                    lastLocation = point
+                    cachedSimplifiedPath = []
+                    lastSimplifiedCount = 0
+                    recordAcceptedRawPoint()
                 }
-                await safetyBeaconService.recordHeartbeat(location: location, isPaused: isPaused)
-                await publishTeamLivePresence(location: location, isPaused: isPaused)
-                await sharedLiveCanvassingService.publishPresence(location: location, isPaused: isPaused)
+                let generation = locationGeneration
+                if let point = update.trackPoint {
+                    let previousWrite = locationPersistenceTask
+                    locationPersistenceTask = Task { @MainActor [weak self] in
+                        await previousWrite?.value
+                        guard let self else { return }
+                        await self.sessionRepository.appendAcceptedPoint(sessionId: sid, location: point)
+                        guard self.sessionId == sid, self.locationGeneration == generation else { return }
+                        await self.persistLocalActiveSessionSnapshot()
+                    }
+                }
+                // Visit timing must not wait for a presence request or a disk write.
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionId == sid, self.locationGeneration == generation,
+                          self.locationPipeline.latestRaw?.timestamp == update.raw.timestamp,
+                          self.autoCompleteEnabled, self.sessionMode == .doorKnocking else { return }
+                    await self.checkAutoComplete(location: update.raw)
+                }
+                publishLatestTrustedLocationIfNeeded(sessionId: sid, generation: generation)
             }
-            return
         }
+        logGPSQualityIfNeeded()
+    }
 
-        let newCoord = location.coordinate
-        let addedDistance = lastLocation.map { location.distance(from: $0) } ?? 0
-        let isNewSegment: Bool
-        if let last = lastLocation {
-            let timeDelta = location.timestamp.timeIntervalSince(last.timestamp)
-            let segmentDistance = location.distance(from: last)
-            isNewSegment = timeDelta > maxTimeGapSeconds && segmentDistance > maxTimeGapDistanceMeters
-        } else {
-            isNewSegment = false
+    private func publishLatestTrustedLocationIfNeeded(sessionId sid: UUID, generation: UUID) {
+        guard locationPublishTask == nil else { return }
+        locationPublishTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.locationGeneration == generation { self.locationPublishTask = nil }
+            }
+            guard self.sessionId == sid, self.locationGeneration == generation,
+                  let raw = self.locationPipeline.latestRaw, SessionLocationPipeline.isFresh(raw) else { return }
+            await self.safetyBeaconService.recordHeartbeat(location: raw, isPaused: false)
+            guard !Task.isCancelled, self.sessionId == sid, self.locationGeneration == generation,
+                  let latest = self.locationPipeline.latestRaw, SessionLocationPipeline.isFresh(latest) else { return }
+            await self.publishTeamLivePresence(location: latest, isPaused: false)
+            guard !Task.isCancelled, self.sessionId == sid, self.locationGeneration == generation,
+                  let newest = self.locationPipeline.latestRaw, SessionLocationPipeline.isFresh(newest) else { return }
+            await self.sharedLiveCanvassingService.publishPresence(location: newest, isPaused: false)
+            guard !Task.isCancelled, self.sessionId == sid, self.locationGeneration == generation else { return }
+            await self.queueProgressSync(force: false)
+            await self.syncLiveActivity(forceStart: false)
         }
-        lastLocation = location
+    }
 
-        Task { @MainActor in
-            currentLocation = location
-            refreshHeadingPresentation(using: location)
-            if autoCompleteEnabled, sessionMode == .doorKnocking {
-                await checkAutoComplete(location: location)
-            }
-            await safetyBeaconService.recordHeartbeat(location: location, isPaused: isPaused)
-            await publishTeamLivePresence(location: location, isPaused: isPaused)
-            await sharedLiveCanvassingService.publishPresence(location: location, isPaused: isPaused)
-            recordAcceptedRawPoint()
-            if let sid = sessionId {
-                await sessionRepository.appendAcceptedPoint(sessionId: sid, location: location)
-            }
-            if isNewSegment {
-                segmentBreaks.insert(pathCoordinates.count)
-                cachedSimplifiedPath = []
-                lastSimplifiedCount = 0
-            }
-            pathCoordinates.append(newCoord)
-            distanceMeters += addedDistance
-            await persistLocalActiveSessionSnapshot()
-            await queueProgressSync(force: false)
-            await syncLiveActivity(forceStart: false)
-        }
+    /// Consumers making visit decisions must use evidence, never the smoothed marker.
+    var trustedLocationForVisits: CLLocation? {
+        if isDemoSession { return currentLocation }
+        guard gpsEnabled, isTrackingLocation, !isPaused, locationQuality == .tracking,
+              locationManager.accuracyAuthorization == .fullAccuracy,
+              let raw = locationPipeline.latestRaw, SessionLocationPipeline.isFresh(raw) else { return nil }
+        return raw
     }
 
     func simplified(_ coords: [CLLocationCoordinate2D], toleranceMeters: Double = 5.0) -> [CLLocationCoordinate2D] {
@@ -3796,11 +3948,12 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         authorizationStatus = status
-        if gpsEnabled && isActive && (status == .authorizedWhenInUse || status == .authorizedAlways) {
+        if gpsEnabled && !isPaused && (isActive || isTrackingLocation) && (status == .authorizedWhenInUse || status == .authorizedAlways) {
             locationError = nil
             startLocationUpdatesIfAuthorized()
             presentBackgroundLocationUpgradePromptIfNeeded()
         } else if status == .denied || status == .restricted {
+            stopLocationUpdates()
             headingManager.stop(reset: true)
             showBackgroundLocationUpgradePrompt = false
             locationError = "Location access denied"
@@ -3809,9 +3962,15 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        guard isTrackingLocation else { return }
+        locationPipeline.markUnavailable()
+        resetAutoCompleteDwell()
+        refreshLocationQuality()
         if let clError = error as? CLError {
             switch clError.code {
             case .denied:
+                stopLocationUpdates()
+                headingManager.stop(reset: true)
                 locationError = "Location access denied"
             case .locationUnknown:
                 locationError = "Searching for GPS..."
@@ -3904,25 +4063,7 @@ class SessionManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     // MARK: - GeoJSON Conversion
 
     private func coordinatesToGeoJSON(_ coordinates: [CLLocationCoordinate2D]) -> String {
-        guard !coordinates.isEmpty else {
-            return """
-            {
-              "type": "LineString",
-              "coordinates": []
-            }
-            """
-        }
-
-        let coordsArray = coordinates.map { coord in
-            "[\(coord.longitude), \(coord.latitude)]"
-        }.joined(separator: ", ")
-
-        return """
-        {
-          "type": "LineString",
-          "coordinates": [\(coordsArray)]
-        }
-        """
+        SessionRouteGeometry.encode(coordinates, breaks: segmentBreaks)
     }
 
     private func syncLiveActivity(forceStart: Bool) async {
@@ -4119,65 +4260,6 @@ private struct SessionCompletionEventRow: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case buildingId = "building_id"
-    }
-}
-
-// MARK: - Session GPS Filter
-private struct SessionGPSFilter {
-    let minPathMovementMeters: Double
-    let maxHorizontalAccuracy: Double
-    let minSpeed: Double
-    let stationarySpeedThreshold: Double
-    let stationaryMovementMeters: Double
-    let stationaryAccuracyMultiplier: Double
-    let stationaryMinImpliedSpeedMPS: Double
-    let maxImpliedSpeedMPS: Double
-
-    func rejectionReason(location: CLLocation, previous: CLLocation?, isProMode: Bool) -> RejectionReason? {
-        if !isProMode {
-            guard location.horizontalAccuracy > 0,
-                  location.horizontalAccuracy <= maxHorizontalAccuracy else { return .poorAccuracy }
-        }
-        guard let previous else { return nil }
-
-        let speedValid = location.speed >= 0
-        let isStationary = !speedValid || location.speed < stationarySpeedThreshold
-        let segmentDistance = location.distance(from: previous)
-        let timeDelta = location.timestamp.timeIntervalSince(previous.timestamp)
-        let impliedSpeed = timeDelta > 0 ? segmentDistance / timeDelta : 0
-        guard impliedSpeed < maxImpliedSpeedMPS else { return .tooFast }
-
-        let speedOK = !speedValid || location.speed >= minSpeed
-        guard speedOK else { return .tooClose }
-
-        let requiredDistance = requiredMovementDistance(
-            isStationary: isStationary,
-            current: location,
-            previous: previous
-        )
-        guard segmentDistance >= requiredDistance else { return .tooClose }
-
-        if isStationary && impliedSpeed < stationaryMinImpliedSpeedMPS {
-            return .tooClose
-        }
-        return nil
-    }
-
-    func shouldAccept(location: CLLocation, previous: CLLocation?, isProMode: Bool) -> Bool {
-        rejectionReason(location: location, previous: previous, isProMode: isProMode) == nil
-    }
-
-    private func requiredMovementDistance(
-        isStationary: Bool,
-        current: CLLocation,
-        previous: CLLocation
-    ) -> Double {
-        let base = isStationary ? stationaryMovementMeters : minPathMovementMeters
-        let currentAccuracy = max(0, current.horizontalAccuracy)
-        let previousAccuracy = max(0, previous.horizontalAccuracy)
-        let combinedAccuracy = currentAccuracy + previousAccuracy
-        let uncertaintyFloor = combinedAccuracy * stationaryAccuracyMultiplier
-        return max(base, uncertaintyFloor)
     }
 }
 

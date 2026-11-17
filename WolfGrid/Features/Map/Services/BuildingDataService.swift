@@ -61,6 +61,21 @@ class BuildingDataService: ObservableObject {
         }
     }
 
+    /// Newly saved doors can be in the live collection before the compact index refreshes.
+    static func indexedCardFeatures(
+        ids: Set<UUID>,
+        lookup: (UUID) -> AddressFeature?,
+        localFeatures: () -> [AddressFeature]
+    ) -> [AddressFeature] {
+        var missing = Set<UUID>()
+        let indexed = ids.compactMap { id -> AddressFeature? in
+            if let feature = lookup(id) { return feature }
+            missing.insert(id)
+            return nil
+        }
+        return missing.isEmpty ? indexed : indexed + addressFeatures(localFeatures(), restrictedTo: missing)
+    }
+
     /// Generated geometry stops are locations awaiting a civic address, not
     /// additional addresses to list in a home card.
     static func isUnresolvedAddress(gersId: String?, houseNumber: String?, streetName: String?, formatted: String?) -> Bool {
@@ -199,7 +214,8 @@ class BuildingDataService: ObservableObject {
         addressTextHint: String? = nil,
         buildingIdentifiers: [String] = [],
         linkedAddressIds: [UUID] = [],
-        remoteRefreshPolicy: BuildingDataRemoteRefreshPolicy = .immediate
+        remoteRefreshPolicy: BuildingDataRemoteRefreshPolicy = .immediate,
+        includesCachedBuildingUnits: Bool = false
     ) async {
         let trace = PerfTrace.begin("home_tap_card", "fetch_building_data", fields: [
             "campaign": campaignId.uuidString,
@@ -218,7 +234,7 @@ class BuildingDataService: ObservableObject {
             addressId: addressId,
             buildingIdentifiers: buildingIdentifiers,
             linkedAddressIds: linkedAddressIds
-        )
+        ) + (includesCachedBuildingUnits ? ":units" : "")
         if let cached = cache[cacheKey], cached.isValid(ttl: cacheTTL) {
             guard requestGeneration == fetchGeneration else {
                 trace.end(status: "cancelled_after_cache_hit")
@@ -264,7 +280,8 @@ class BuildingDataService: ObservableObject {
             addressId: addressId,
             preferredAddressId: preferredAddressId,
             buildingIdentifiers: buildingIdentifiers,
-            linkedAddressIds: linkedAddressIds
+            linkedAddressIds: linkedAddressIds,
+            includesCachedBuildingUnits: includesCachedBuildingUnits
         )
         localTrace.end(status: localData == nil ? "miss" : "hit", fields: [
             "addresses": localData?.addresses.count ?? 0,
@@ -291,7 +308,8 @@ class BuildingDataService: ObservableObject {
                     addressTextHint: addressTextHint,
                     buildingIdentifiers: buildingIdentifiers,
                     linkedAddressIds: linkedAddressIds,
-                    localData: localData
+                    localData: localData,
+                    includesCachedBuildingUnits: includesCachedBuildingUnits
                 )
                 trace.end(status: "local_first_background_refresh", fields: [
                     "addresses": localData.addresses.count,
@@ -361,7 +379,8 @@ class BuildingDataService: ObservableObject {
                 addressTextHint: addressTextHint,
                 buildingIdentifiers: buildingIdentifiers,
                 linkedAddressIds: linkedAddressIds,
-                localData: localData
+                localData: localData,
+                includesCachedBuildingUnits: includesCachedBuildingUnits
             )
             remoteTrace.end(status: "success", fields: [
                 "addresses": data.addresses.count,
@@ -391,7 +410,8 @@ class BuildingDataService: ObservableObject {
                 addressId: addressId,
                 preferredAddressId: preferredAddressId,
                 buildingIdentifiers: buildingIdentifiers,
-                linkedAddressIds: linkedAddressIds
+                linkedAddressIds: linkedAddressIds,
+                includesCachedBuildingUnits: includesCachedBuildingUnits
             ) {
                 guard requestGeneration == fetchGeneration else {
                     trace.end(status: "cancelled_after_error_local")
@@ -458,7 +478,8 @@ class BuildingDataService: ObservableObject {
         addressTextHint: String?,
         buildingIdentifiers: [String],
         linkedAddressIds: [UUID],
-        localData: BuildingData
+        localData: BuildingData,
+        includesCachedBuildingUnits: Bool
     ) {
         guard NetworkMonitor.shared.isOnline else {
             PerfTrace.event("home_tap_card", "background_remote_refresh.skip", fields: [
@@ -506,7 +527,8 @@ class BuildingDataService: ObservableObject {
                     addressTextHint: addressTextHint,
                     buildingIdentifiers: buildingIdentifiers,
                     linkedAddressIds: linkedAddressIds,
-                    localData: localData
+                    localData: localData,
+                    includesCachedBuildingUnits: includesCachedBuildingUnits
                 )
                 guard !Task.isCancelled, requestGeneration == self.fetchGeneration else {
                     trace.end(status: "cancelled")
@@ -538,7 +560,8 @@ class BuildingDataService: ObservableObject {
         addressTextHint: String?,
         buildingIdentifiers: [String],
         linkedAddressIds: [UUID],
-        localData: BuildingData?
+        localData: BuildingData?,
+        includesCachedBuildingUnits: Bool
     ) async throws -> BuildingData {
         let decoder = JSONDecoder.supabaseDates
         var resolvedAddress: CampaignAddressResponse?
@@ -703,6 +726,39 @@ class BuildingDataService: ObservableObject {
             preferredAddressId: preferredAddressId,
             requestedAddressId: addressId
         )
+        if includesCachedBuildingUnits, selectionAddressIds == nil, preferredAddressId == nil {
+            // A verified server link can be newer than the compact map index.
+            let edits = CampaignMapEditStore.shared.state(for: campaignId.uuidString)
+            let identifiers = Set(Self.normalizedIdentifierList([gersId] + buildingIdentifiers))
+            let linkedUnits = persistedLinkedAddresses.filter { address in
+                guard BuildingUnitLabels.unit(in: address.formatted ?? "") != nil else { return false }
+                let edit = edits.features[CampaignMapItem(.address, address.id.uuidString).id]
+                guard edit?.hidden != true else { return false }
+                if edit?.buildingLinkSet == true {
+                    return edit?.buildingId.map { identifiers.contains($0.lowercased()) } == true
+                }
+                return true
+            }
+            allAddressResponses = Self.deduplicatedAddressesForDisplay(allAddressResponses + linkedUnits,
+                requestedAddressId: addressId)
+        }
+        let remoteIds = Set(allAddressResponses.map(\.id))
+        if let localData {
+            if let preferredAddressId {
+                if localData.address?.id == preferredAddressId, !remoteIds.contains(preferredAddressId) {
+                    return localData
+                }
+            } else {
+                let linkedIds = Set(linkedAddressIds)
+                // A background fetch can run before the outbox uploads a new door.
+                if localData.addresses.contains(where: {
+                    !remoteIds.contains($0.id) &&
+                        (linkedIds.contains($0.id) || BuildingUnitLabels.unit(in: $0.formatted) != nil)
+                }) {
+                    return localData
+                }
+            }
+        }
         allAddressResponses = Self.sortAddressesForDisplay(allAddressResponses)
         if allAddressResponses.isEmpty {
             if let localData {
@@ -714,7 +770,8 @@ class BuildingDataService: ObservableObject {
                 addressId: addressId,
                 preferredAddressId: preferredAddressId,
                 buildingIdentifiers: buildingIdentifiers,
-                linkedAddressIds: linkedAddressIds
+                linkedAddressIds: linkedAddressIds,
+                includesCachedBuildingUnits: includesCachedBuildingUnits
             ) {
                 return loadedLocalData
             }
@@ -958,51 +1015,41 @@ class BuildingDataService: ObservableObject {
     }
 
     private static func normalizedAddressIdentity(for address: CampaignAddressResponse) -> String {
-        let house = normalizedHouseNumberIdentity(for: address)
-        let street = normalizedStreetName(for: address)
-        let primary = [house, normalizedStreetIdentityPart(street)]
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-
-        if !primary.isEmpty {
-            return primary
-        }
-
-        let formatted = (address.formatted ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let streetOnly = formatted.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? formatted
-        let fallback = normalizedStreetIdentityPart(streetOnly)
-        return fallback.isEmpty ? address.id.uuidString.lowercased() : fallback
+        normalizedAddressIdentity(house: normalizedHouseNumberIdentity(for: address),
+            street: normalizedStreetName(for: address), formatted: address.formatted ?? "")
+            ?? address.id.uuidString.lowercased()
     }
 
     private static func normalizedAddressIdentity(for address: ResolvedAddress) -> String {
-        let house = normalizedHouseNumberIdentity(for: address)
-        let street = normalizedStreetName(for: address)
-        let primary = [house, normalizedStreetIdentityPart(street)]
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        normalizedAddressIdentity(house: normalizedHouseNumberIdentity(for: address),
+            street: normalizedStreetName(for: address), formatted: address.formatted)
+            ?? address.id.uuidString.lowercased()
+    }
 
-        if !primary.isEmpty {
-            return primary
+    static func isSameBuildingStreet(_ lhs: String, _ rhs: String?) -> Bool {
+        guard let rhs, let lhsIdentity = normalizedAddressIdentity(fromText: BuildingUnitLabels.baseAddress(lhs)) else {
+            return false
         }
-
-        let formatted = address.formatted.trimmingCharacters(in: .whitespacesAndNewlines)
-        let streetOnly = formatted.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? formatted
-        let fallback = normalizedStreetIdentityPart(streetOnly)
-        return fallback.isEmpty ? address.id.uuidString.lowercased() : fallback
+        return lhsIdentity == normalizedAddressIdentity(fromText: BuildingUnitLabels.baseAddress(rhs))
     }
 
     private static func normalizedAddressIdentity(fromText value: String?) -> String? {
-        let raw = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return nil }
+        let formatted = value ?? ""
+        let streetLine = BuildingUnitLabels.baseAddress(formatted).split(separator: ",", maxSplits: 1).first ?? ""
+        let parts = streetLine.split(separator: " ", maxSplits: 1)
+        guard let house = parts.first else { return nil }
+        return normalizedAddressIdentity(house: normalizedAddressPart(String(house)),
+            street: parts.count > 1 ? String(parts[1]) : "", formatted: formatted)
+    }
 
-        let streetOnly = raw.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? raw
-        let parts = streetOnly.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-        guard let first = parts.first else { return normalizedAddressPart(streetOnly) }
-
-        let house = normalizedAddressPart(String(first))
-        let street = parts.count > 1 ? normalizedStreetIdentityPart(String(parts[1])) : ""
-        let identity = [house, street].filter { !$0.isEmpty }.joined(separator: " ")
-        return identity.isEmpty ? nil : identity
+    private static func normalizedAddressIdentity(house: String, street: String, formatted: String) -> String? {
+        let unit = BuildingUnitLabels.unit(in: formatted) ?? BuildingUnitLabels.unit(in: street)
+        let primary = [house, normalizedStreetIdentityPart(BuildingUnitLabels.baseAddress(street))]
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        let fallback = BuildingUnitLabels.baseAddress(formatted).split(separator: ",", maxSplits: 1).first ?? ""
+        let base = primary.isEmpty ? normalizedStreetIdentityPart(String(fallback)) : primary
+        guard !base.isEmpty else { return nil }
+        return unit.map { "\(base)|unit:\($0)" } ?? base
     }
 
     private static func normalizedHouseNumberIdentity(for address: CampaignAddressResponse) -> String {
@@ -1221,7 +1268,11 @@ class BuildingDataService: ObservableObject {
             let features: [AddressFeature]
             if !CampaignMapEditStore.shared.hasEdits(campaignId.uuidString),
                let index = service.compactFieldIndex(for: campaignId.uuidString) {
-                features = selectionAddressIds.compactMap { index.addressFeature(id: $0.uuidString) }
+                features = Self.indexedCardFeatures(ids: selectionAddressIds, lookup: {
+                    index.addressFeature(id: $0.uuidString)
+                }, localFeatures: {
+                    service.addresses(for: campaignId.uuidString)?.features ?? []
+                })
             } else if let loaded = service.addresses(for: campaignId.uuidString)?.features {
                 features = loaded
             } else {
@@ -1255,9 +1306,17 @@ class BuildingDataService: ObservableObject {
             let storedIds = identifiers.flatMap { index.addressIds(forBuilding: $0) }
             let explicitIds = [addressId?.uuidString, building?.properties.addressId].compactMap { $0 }
                 + linkedAddressIds.map(\.uuidString)
-            let selectedIds = addressId != nil && !explicitIds.isEmpty ? explicitIds : (storedIds.isEmpty ? explicitIds : storedIds)
+            let selectedIds = addressId != nil && !explicitIds.isEmpty ? explicitIds : storedIds + explicitIds
+            var features = selectedIds.compactMap { index.addressFeature(id: $0) }
+            let foundIds = Set(features.compactMap { ($0.properties.id ?? $0.id)?.lowercased() })
+            let missingIds = Set(selectedIds.map { $0.lowercased() }).subtracting(foundIds)
+            if !missingIds.isEmpty {
+                features += (MapFeaturesService.shared.addresses(for: campaignId.uuidString)?.features ?? []).filter {
+                    missingIds.contains(($0.properties.id ?? $0.id ?? "").lowercased())
+                }
+            }
             var seen = Set<UUID>()
-            var addresses = selectedIds.compactMap { index.addressFeature(id: $0) }
+            var addresses = features
                 .compactMap { resolvedAddress(from: $0, fallbackGersId: gersId) }
                 .filter { seen.insert($0.id).inserted }
             addresses = Self.deduplicatedResolvedAddressesForDisplay(
@@ -1269,12 +1328,25 @@ class BuildingDataService: ObservableObject {
                                               matchedAddressIDs: Set(addresses.map(\.id)))
             }
         }
-        guard let bundle = await CampaignRepository.shared.getCampaignMapBundle(campaignId: campaignId.uuidString) else {
+        // The open map already owns these rows. A tap must not read/decode
+        // every road and parcel from disk just to resolve one home.
+        let service = MapFeaturesService.shared
+        let localBuildings: [BuildingFeature]
+        let localAddresses: [AddressFeature]
+        if service.hasLoadedCampaignData(campaignId: campaignId.uuidString),
+           let buildings = service.buildings(for: campaignId.uuidString),
+           let addresses = service.addresses(for: campaignId.uuidString) {
+            localBuildings = buildings.features
+            localAddresses = addresses.features
+        } else if let bundle = await CampaignRepository.shared.getCampaignMapBundle(campaignId: campaignId.uuidString) {
+            localBuildings = bundle.buildings.features
+            localAddresses = bundle.addresses.features
+        } else {
             return nil
         }
 
         let normalizedIdentifiers = Set(Self.normalizedIdentifierList([gersId] + buildingIdentifiers))
-        let buildingFeature = bundle.buildings.features.first { feature in
+        let buildingFeature = localBuildings.first { feature in
             if let featureId = feature.id?.lowercased(), normalizedIdentifiers.contains(featureId) {
                 return true
             }
@@ -1295,7 +1367,7 @@ class BuildingDataService: ObservableObject {
         }
         explicitAddressIds.formUnion(linkedAddressIds.map { $0.uuidString.lowercased() })
 
-        let explicitMatches = bundle.addresses.features.filter { feature in
+        let explicitMatches = localAddresses.filter { feature in
             let featureAddressId = (feature.properties.id ?? feature.id)?.lowercased()
             if let featureAddressId, explicitAddressIds.contains(featureAddressId) {
                 return true
@@ -1303,7 +1375,7 @@ class BuildingDataService: ObservableObject {
             return false
         }
 
-        let persistedBuildingMatches = bundle.addresses.features.filter { feature in
+        let persistedBuildingMatches = localAddresses.filter { feature in
             let addressBuildingIdentifiers = [
                 feature.properties.buildingGersId,
                 feature.properties.gersId
@@ -1360,22 +1432,34 @@ class BuildingDataService: ObservableObject {
         addressId: UUID?,
         preferredAddressId: UUID?,
         buildingIdentifiers: [String] = [],
-        linkedAddressIds: [UUID] = []
+        linkedAddressIds: [UUID] = [],
+        includesCachedBuildingUnits: Bool
     ) async -> BuildingData? {
-        guard let localResolution = await resolveLocalAddressResolution(
+        let localResolution = await resolveLocalAddressResolution(
             gersId: gersId,
             campaignId: campaignId,
             addressId: addressId,
             preferredAddressId: preferredAddressId,
             buildingIdentifiers: buildingIdentifiers,
             linkedAddressIds: linkedAddressIds
-        ) else {
-            return nil
-        }
+        )
         let requestedAddressId = addressId?.uuidString.lowercased()
-        let preferredAddressId = preferredAddressId?.uuidString.lowercased()
-        let resolvedAddresses = localResolution.resolvedAddresses
-        let primaryAddress = preferredAddressId.flatMap { preferred in
+        let preferredAddressKey = preferredAddressId?.uuidString.lowercased()
+        var resolvedAddresses = localResolution?.resolvedAddresses ?? []
+        if includesCachedBuildingUnits, selectionAddressIds == nil {
+            let state = CampaignMapEditStore.shared.state(for: campaignId.uuidString)
+            let identifiers = Set(Self.normalizedIdentifierList([gersId] + buildingIdentifiers))
+            let cached = await CampaignRepository.shared.cachedBuildingUnitFeatures(
+                campaignId: campaignId.uuidString, buildingIds: Array(identifiers))
+            let additions = Self.editedCardFeatures(cached, building: nil, identifiers: identifiers,
+                explicitIDs: [], state: state).compactMap { resolvedAddress(from: $0, fallbackGersId: gersId) }
+            let presentIds = Set(resolvedAddresses.map(\.id))
+            resolvedAddresses += additions.filter { !presentIds.contains($0.id) }
+            resolvedAddresses = Self.deduplicatedResolvedAddressesForDisplay(resolvedAddresses,
+                preferredAddressId: preferredAddressId, requestedAddressId: addressId)
+        }
+        guard localResolution != nil || !resolvedAddresses.isEmpty else { return nil }
+        let primaryAddress = preferredAddressKey.flatMap { preferred in
             resolvedAddresses.first(where: { $0.id.uuidString.lowercased() == preferred })
         } ?? requestedAddressId.flatMap { requested in
             resolvedAddresses.first(where: { $0.id.uuidString.lowercased() == requested })
@@ -1397,7 +1481,7 @@ class BuildingDataService: ObservableObject {
         }
 
         let qrStatus: QRStatus
-        if let buildingFeature = localResolution.buildingFeature {
+        if let buildingFeature = localResolution?.buildingFeature {
             qrStatus = QRStatus(
                 hasFlyer: buildingFeature.properties.scansTotal > 0 || (buildingFeature.properties.qrScanned ?? false),
                 totalScans: buildingFeature.properties.scansTotal,
@@ -1415,7 +1499,7 @@ class BuildingDataService: ObservableObject {
             addresses: resolvedAddresses,
             residents: residents,
             qrStatus: qrStatus,
-            buildingExists: localResolution.buildingFeature != nil || !resolvedAddresses.isEmpty,
+            buildingExists: localResolution?.buildingFeature != nil || !resolvedAddresses.isEmpty,
             addressLinked: !resolvedAddresses.isEmpty,
             contactName: metadata?.contactName ?? primaryResident?.fullName,
             leadStatus: metadata?.leadStatus ?? primaryResident?.status.rawValue,

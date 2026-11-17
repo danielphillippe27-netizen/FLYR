@@ -79,6 +79,11 @@
 	<string>We use your location in the background during an active canvassing or delivery session so route tracking can continue while the app is locked or in the background.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>We use your location to track routes and progress during active canvassing and delivery sessions.</string>
+	<key>NSLocationTemporaryUsageDescriptionDictionary</key>
+	<dict>
+		<key>WalkingSession</key>
+		<string>Precise Location lets WolfGrid show where you are walking and reliably record your route and nearby visits.</string>
+	</dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>The microphone is used for voice calls, optional push-to-talk session voice, and voice notes.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

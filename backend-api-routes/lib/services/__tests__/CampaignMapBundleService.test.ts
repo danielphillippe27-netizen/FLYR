@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { test } from 'node:test';
 import {
+  CampaignMapBundleService,
   applyLinksToFeatureCollections,
   applyParcelLinksToAddresses,
   canonicalizeCampaignMapBundleAddresses,
@@ -87,7 +89,7 @@ assert.equal(
 );
 
 assert.equal(
-  shouldRefreshBundleForCacheVersion('canonical-map-bundle-v10'),
+  shouldRefreshBundleForCacheVersion('canonical-map-bundle-v11'),
   false,
   'keeps bundles written by the current bundle cache version'
 );
@@ -628,3 +630,71 @@ assert.deepEqual(
 );
 
 console.log('CampaignMapBundleService polished-cache freshness tests passed.');
+
+test('first bundle serves addresses while initial parcels are still processing', async () => {
+  const campaignId = 'first-map';
+  const rpcCalls: string[] = [];
+  const campaignSelections: string[] = [];
+  const empty = { type: 'FeatureCollection', features: [] };
+  const addresses = {
+    type: 'FeatureCollection',
+    features: [{
+      type: 'Feature',
+      id: 'address-1',
+      geometry: { type: 'Point', coordinates: [-79.4, 43.7] },
+      properties: { address_id: 'address-1', house_number: '12', street: 'Main Street' },
+    }],
+  };
+  const buildings = {
+    type: 'FeatureCollection',
+    features: [{
+      type: 'Feature',
+      id: 'building-1',
+      geometry: { type: 'Polygon', coordinates: [[[-79.4, 43.7], [-79.401, 43.7], [-79.4, 43.701], [-79.4, 43.7]]] },
+      properties: { building_id: 'building-1' },
+    }],
+  };
+  const rows: Record<string, unknown> = {
+    campaigns: { provision_phase: 'map_ready', parcel_enrichment_status: 'processing' },
+    campaign_map_bundles: null,
+    campaign_polished_building_features: { feature_count: 1, feature_collection: buildings },
+    building_address_links: [],
+    address_orphans: [],
+  };
+  const supabase = {
+    from(table: string) {
+      assert.ok(table in rows, `Unexpected table read: ${table}`);
+      const result = { data: rows[table], error: null };
+      const query = Object.assign(Promise.resolve(result), {
+        select(columns: string) {
+          if (table === 'campaigns') campaignSelections.push(columns);
+          return query;
+        },
+        eq: () => query,
+        maybeSingle: () => Promise.resolve(result),
+      });
+      return query;
+    },
+    async rpc(name: string) {
+      rpcCalls.push(name);
+      const results: Record<string, unknown> = {
+        rpc_get_campaign_map_source_version: { source_version: 'initial' },
+        rpc_get_campaign_addresses: addresses,
+        rpc_get_campaign_roads_v2: empty,
+        rpc_upsert_campaign_map_bundle: null,
+      };
+      assert.ok(name in results, `Unexpected RPC: ${name}`);
+      return { data: results[name], error: null };
+    },
+  } as unknown as ConstructorParameters<typeof CampaignMapBundleService>[0];
+
+  const result = await new CampaignMapBundleService(supabase).resolve(campaignId);
+
+  assert.equal(result.status, 'ok');
+  assert.equal(result.bundle.addresses.features.length, 1);
+  assert.equal(result.bundle.buildings.features.length, 1);
+  assert.equal(result.bundle.parcels.features.length, 0);
+  assert.equal(result.bundle.links_status, 'pending_provision');
+  assert.deepEqual(campaignSelections, ['provision_phase, parcel_enrichment_status']);
+  assert.ok(!rpcCalls.includes('rpc_refresh_campaign_map_links'));
+});

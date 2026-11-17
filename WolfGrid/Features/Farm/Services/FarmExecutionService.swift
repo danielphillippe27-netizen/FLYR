@@ -13,16 +13,32 @@ actor FarmExecutionService {
             return nil
         }
 
-        guard let farm = try await farmService.fetchFarm(id: touch.farmId) else {
-            return nil
+        let farm: Farm?
+        if let cached = await FarmOfflineRepository.shared.getCachedFarm(id: touch.farmId) {
+            farm = cached
+        } else {
+            farm = try await FieldConnection.within(FieldConnection.roundLookupBudget) { [farmService] in
+                try await farmService.fetchFarm(id: touch.farmId, refreshCount: false)
+            }
         }
+        guard let farm else { return nil }
 
-        let allTouches = try await touchService.fetchTouches(farmId: touch.farmId)
-        let cycleNumber = FarmCycleResolver.resolveCycleNumber(
-            for: touch,
-            among: allTouches,
-            touchesPerInterval: max(1, farm.touchesPerInterval ?? farm.frequency)
-        )
+        // A selected plan already carries its round. Only legacy plans may
+        // need to look up that one touch again.
+        var savedCycle = touch.cycleNumber
+        if savedCycle == nil {
+            savedCycle = await FarmOfflineRepository.shared.getCachedTouch(id: touch.id)?.cycleNumber
+            if savedCycle == nil, NetworkMonitor.shared.isOnline {
+                do {
+                    savedCycle = try await FieldConnection.within(FieldConnection.roundLookupBudget) { [touchService] in
+                        try await touchService.fetchTouch(id: touch.id)?.cycleNumber
+                    }
+                } catch where FieldConnection.allowsCachedRound(after: error) {
+                    // Legacy touches without a saved round keep the existing round-one default.
+                }
+            }
+        }
+        let cycleNumber = max(1, savedCycle ?? 1)
 
         return FarmExecutionContext(
             farmId: farm.id,
@@ -33,7 +49,7 @@ actor FarmExecutionService {
             touchType: touch.type,
             campaignId: campaignId,
             cycleNumber: cycleNumber,
-            cycleName: "Cycle \(cycleNumber)"
+            cycleName: "Round \(cycleNumber)"
         )
     }
 

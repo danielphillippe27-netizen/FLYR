@@ -140,9 +140,52 @@ private struct CachedFarmAddressStatusRecord: Codable, FetchableRecord, Persista
 final class FarmOfflineRepository {
     static let shared = FarmOfflineRepository()
 
-    private let dbQueue = OfflineDatabase.shared.dbQueue
+    private let dbQueue: DatabaseQueue
 
-    private init() {}
+    init(dbQueue: DatabaseQueue = OfflineDatabase.shared.dbQueue) {
+        self.dbQueue = dbQueue
+    }
+
+    /// Store the authoritative link separately from historical touch campaigns.
+    func hasPendingRoundChanges(farmId: UUID) async throws -> Bool {
+        try await dbQueue.read { db in
+            try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM cached_farm_touches WHERE farm_id=? AND dirty=1)
+                OR EXISTS(SELECT 1 FROM cached_farm_touch_address_statuses WHERE farm_id=? AND dirty=1)
+                """, arguments: [farmId.uuidString, farmId.uuidString]) ?? false
+        }
+    }
+
+    func cacheLinkedCampaign(farmId: UUID, campaignId: UUID?) async {
+        try? await dbQueue.write { db in
+            if let campaignId {
+                try db.execute(sql: "INSERT INTO cached_farm_campaign_links(farm_id, campaign_id) VALUES (?, ?) ON CONFLICT(farm_id) DO UPDATE SET campaign_id = excluded.campaign_id",
+                               arguments: [farmId.uuidString, campaignId.uuidString])
+            } else {
+                try db.execute(sql: "DELETE FROM cached_farm_campaign_links WHERE farm_id = ?", arguments: [farmId.uuidString])
+            }
+        }
+    }
+
+    func getCachedLinkedCampaign(farmId: UUID) async -> UUID? {
+        try? await dbQueue.read { db in
+            try String.fetchOne(db, sql: "SELECT campaign_id FROM cached_farm_campaign_links WHERE farm_id = ?",
+                                arguments: [farmId.uuidString]).flatMap(UUID.init(uuidString:))
+        }
+    }
+
+    func getUnambiguousLegacyCampaign(farmId: UUID) async -> UUID? {
+        try? await dbQueue.read { db in
+            // Read identifiers only; decoding every farm address delayed offline opens.
+            let ids = try String.fetchAll(db, sql: """
+                SELECT DISTINCT lower(campaign_id) FROM cached_farm_touches WHERE farm_id = ? AND campaign_id IS NOT NULL
+                UNION
+                SELECT DISTINCT lower(campaign_id) FROM cached_farm_addresses WHERE farm_id = ? AND campaign_id IS NOT NULL
+                LIMIT 2
+                """, arguments: [farmId.uuidString, farmId.uuidString])
+            return ids.count == 1 ? UUID(uuidString: ids[0]) : nil
+        }
+    }
 
     func upsertFarms(_ farms: [Farm], userId: UUID, workspaceId: UUID?) async {
         let cachedAt = OfflineDateCodec.string(from: Date())
@@ -171,6 +214,7 @@ final class FarmOfflineRepository {
     func removeCachedFarm(id: UUID) async {
         try? await dbQueue.write { db in
             _ = try CachedFarmRecord.deleteOne(db, key: id.uuidString)
+            try db.execute(sql: "DELETE FROM cached_farm_campaign_links WHERE farm_id = ?", arguments: [id.uuidString])
         }
     }
 
@@ -247,11 +291,11 @@ final class FarmOfflineRepository {
         }
     }
 
-    func getCachedTouches(farmId: UUID) async -> [FarmTouch] {
+    func getCachedTouches(farmId: UUID, dirtyOnly: Bool = false) async -> [FarmTouch] {
         (try? await dbQueue.read { db in
-            try CachedFarmTouchRecord
-                .filter(Column("farm_id") == farmId.uuidString)
-                .order(Column("date").asc, Column("order_index").asc)
+            let farmTouches = CachedFarmTouchRecord.filter(Column("farm_id") == farmId.uuidString)
+            let touches = dirtyOnly ? farmTouches.filter(Column("dirty") == 1) : farmTouches
+            return try touches.order(Column("date").asc, Column("order_index").asc)
                 .fetchAll(db)
                 .compactMap { OfflineJSONCodec.decode(FarmTouch.self, from: $0.payloadJSON) }
         }) ?? []
@@ -458,11 +502,15 @@ final class FarmOfflineRepository {
             cycleNumber: context.cycleNumber,
             addressId: addressId
         )
+        let existing = try CachedFarmAddressStatusRecord.fetchOne(db, key: recordId)
+        let trimmed = notes?.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        let incoming = trimmed.flatMap { $0.isEmpty ? nil : $0 }
+        let savedNotes = (status == .none || status == .untouched) ? incoming : (incoming ?? existing?.notes)
         let payload = FarmAddressOutcomeOutboxPayload(
             farmExecutionContext: OfflineFarmExecutionPayload(context: context),
             addressId: addressId.uuidString,
             status: status.rawValue,
-            notes: notes,
+            notes: savedNotes,
             occurredAt: occurredAtString
         )
             let record = CachedFarmAddressStatusRecord(
@@ -472,7 +520,7 @@ final class FarmOfflineRepository {
                 cycleNumber: context.cycleNumber,
                 addressId: addressId.uuidString,
                 status: status.rawValue,
-                notes: notes,
+                notes: savedNotes,
                 occurredAt: occurredAtString,
                 dirty: dirty ? 1 : 0,
                 payloadJSON: OfflineJSONCodec.encode(payload),
@@ -486,8 +534,9 @@ final class FarmOfflineRepository {
     func markAddressOutcomeSynced(
         context: FarmExecutionContext,
         addressId: UUID,
-        at date: Date = Date()
-    ) async {
+        at date: Date = Date(),
+        acknowledgingThrough: Date
+    ) async throws {
         let syncedAt = OfflineDateCodec.string(from: date)
         let recordId = Self.statusRecordId(
             farmId: context.farmId,
@@ -495,15 +544,15 @@ final class FarmOfflineRepository {
             cycleNumber: context.cycleNumber,
             addressId: addressId
         )
-        try? await dbQueue.write { db in
+        try await dbQueue.write { db in
             try db.execute(
                 sql: """
                 UPDATE cached_farm_touch_address_statuses
                 SET dirty = 0,
                     synced_at = ?
-                WHERE id = ?
+                WHERE id = ? AND occurred_at <= ?
                 """,
-                arguments: [syncedAt, recordId]
+                arguments: [syncedAt, recordId, OfflineDateCodec.string(from: acknowledgingThrough)]
             )
         }
     }
@@ -534,8 +583,8 @@ final class FarmOfflineRepository {
                 streetName: existing.streetName,
                 locality: existing.locality,
                 region: existing.region,
-                visitedCount: max(existing.visitedCount, 1),
-                lastVisitedAt: occurredAt,
+                visitedCount: status.countsAsSessionDoor ? max(existing.visitedCount, 1) : existing.visitedCount,
+                lastVisitedAt: status.countsAsSessionDoor ? occurredAt : existing.lastVisitedAt,
                 lastOutcomeStatus: status.rawValue,
                 geomJson: existing.geomJson,
                 createdAt: existing.createdAt

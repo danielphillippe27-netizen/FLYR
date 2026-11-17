@@ -40,12 +40,7 @@ actor FarmTouchService {
             return nil
         }
 
-        let existingTouches = try await fetchTouches(farmId: touch.farmId)
-        let siblingTouches = existingTouches.filter { $0.id != touch.id }
-        return FarmCycleResolver.nextCycleNumber(
-            existingTouches: siblingTouches,
-            touchesPerInterval: max(1, farm.touchesPerInterval ?? farm.frequency)
-        )
+        return FarmCycleResolver.activeCycleNumber(for: farm)
     }
     
     // MARK: - Fetch Touches

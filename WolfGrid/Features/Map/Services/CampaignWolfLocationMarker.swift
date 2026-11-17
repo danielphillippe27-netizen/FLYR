@@ -7,6 +7,7 @@ final class CampaignWolfLocationMarker {
     private weak var mapView: MapView?
     private let sourceID: String
     private let layerID = "campaign-local-wolf"
+    private let accuracySourceID = "campaign-local-location-accuracy"
     private var renderer: WolfyMapPrototypeRenderer?
     private var economyStore: WolfyEconomyStore?
     private var equipment: [String:String] = [:]
@@ -119,6 +120,7 @@ final class CampaignWolfLocationMarker {
 
     private func refresh() {
         guard let mapView else { stop(); return }
+        updateAccuracyOverlay()
         let active = show && foreground && location != nil
         if active && !useWolf {
             stopTimer()
@@ -173,6 +175,34 @@ final class CampaignWolfLocationMarker {
         continuousUpdates = false
     }
 
+    /// A geographic radius, so uncertainty remains honest at every zoom level.
+    private func updateAccuracyOverlay() {
+        guard let map = mapView?.mapboxMap, map.sourceExists(withId: sourceID) else { return }
+        do {
+            if !map.sourceExists(withId: accuracySourceID) {
+                var source = GeoJSONSource(id: accuracySourceID)
+                source.data = .featureCollection(FeatureCollection(features: []))
+                try map.addSource(source)
+            }
+            if !map.layerExists(withId: accuracySourceID) {
+                var layer = FillLayer(id: accuracySourceID, source: accuracySourceID)
+                layer.fillColor = .constant(StyleColor(UIColor.systemBlue))
+                layer.fillOpacity = .constant(0.10)
+                layer.fillOutlineColor = .constant(StyleColor(UIColor.systemBlue.withAlphaComponent(0.3)))
+                try map.addLayer(layer)
+            }
+            var features: [Feature] = []
+            if show, foreground, let location, location.horizontalAccuracy > 0 {
+                let circle = Polygon(center: location.coordinate, radius: location.horizontalAccuracy, vertices: 64)
+                features = [Feature(geometry: .polygon(circle))]
+            }
+            map.updateGeoJSONSource(withId: accuracySourceID,
+                                    geoJSON: .featureCollection(FeatureCollection(features: features)))
+        } catch {
+            // A style transition can temporarily remove the source; styleLoaded retries.
+        }
+    }
+
     private func scheduleUpdate(_ schedule: WolfMapMotionPolicy.Schedule) {
         guard let interval = schedule.nextUpdate else { stopTimer(); return }
         if schedule.animated && continuousUpdates && timer != nil { return }
@@ -199,6 +229,8 @@ final class CampaignWolfLocationMarker {
 
     func stop() {
         stopTimer()
+        show = false
+        updateAccuracyOverlay()
         renderer?.setVisible(false)
         motionPolicy.reset()
         styleObservation?.cancel(); styleObservation = nil

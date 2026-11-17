@@ -1,7 +1,7 @@
 import SwiftUI
 import Supabase
 
-private struct FieldSalesReport: Decodable {
+struct FieldSalesReport: Decodable {
     let enabled: Bool
     let needs_setup: Bool?
     let currency: String?
@@ -36,6 +36,7 @@ private struct FieldSalesReport: Decodable {
     struct Metrics: Decodable {
         let available: Bool; let doors: Int?; let conversations: Int?; let leads: Int?; let appointments: Int?
         let appointments_completed: Int?; let opportunities: Int?; let close_rate: String?
+        let appointments_converted: Int?
     }
     struct Sale: Decodable, Identifiable {
         let id: UUID; let rep_name: String; let status: String; let sold_on: String; let product: String

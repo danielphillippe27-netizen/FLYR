@@ -99,7 +99,9 @@ enum FieldSalesService {
         let amount = editableMoney(magnitude, currency: code).split(separator: ".")
         let digits = Array(String(amount[0]).reversed())
         let grouped = stride(from: 0, to: digits.count, by: 3).map { String(digits[$0..<min($0 + 3, digits.count)].reversed()) }.reversed().joined(separator: ",")
-        return "\(code) \(negative ? "−" : "")\(grouped)" + (amount.count > 1 ? ".\(amount[1])" : "")
+        let sign = negative ? "−" : ""
+        let prefix = code == "CAD" ? "\(sign)$" : "\(code) \(sign)"
+        return "\(prefix)\(grouped)" + (amount.count > 1 ? ".\(amount[1])" : "")
     }
     static func editableMoney(_ value: String?, currency: String?) -> String {
         guard let value else { return "" }

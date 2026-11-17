@@ -3,6 +3,7 @@ import UIKit
 import Supabase
 
 struct SettingsView: View {
+    @AppStorage("sessionMilestonesEnabled") private var sessionMilestonesEnabled = true
     @AppStorage("stormMapsEnabled") private var stormMapsEnabled = false
     @AppStorage("farmsEnabled") private var farmsEnabled = false
     @AppStorage("showCampaignDemoController") private var showCampaignDemoController = false
@@ -47,6 +48,7 @@ struct SettingsView: View {
                 if let user = auth.user {
                     // Profile Section
                     profileSection(user: user)
+                    FieldSalesWorkspaceSettings()
                     Section("Business Card") {
                         NavigationLink { BusinessCardEditorView() } label: {
                             Label("My Business Card", systemImage: "person.crop.rectangle")
@@ -87,6 +89,14 @@ struct SettingsView: View {
                         Text("Campaign Maps")
                     } footer: {
                         Text("Show the Storms button when creating a campaign. Find recent hail storms, select a weather area, or draw your own. Workspace Storm Maps access is required.")
+                    }
+
+                    Section {
+                        Toggle("Milestone Celebrations", isOn: $sessionMilestonesEnabled)
+                    } header: {
+                        Text("Session Goals")
+                    } footer: {
+                        Text("Celebrate 25%, 50%, 75%, 90%, and completion of your session target. Respects Reduce Motion. No sound.")
                     }
 
                     // Appearance

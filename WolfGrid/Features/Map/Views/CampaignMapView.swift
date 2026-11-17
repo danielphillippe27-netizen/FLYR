@@ -33,7 +33,33 @@ private final class DemoMapDerivedDataCache {
 
 /// Worker caches contain thousands of records; replacing one must not ask
 /// SwiftUI to compare the entire index as view state.
-private final class FarmLiveMatchIndexStorage {
+@MainActor
+private final class FarmLiveMatchIndexStorage: NSObject {
+    var isPanning = false
+    var panFrameProbe = SessionMapFrameProbe()
+
+    @objc func panChanged(_ gesture: UIGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            isPanning = true
+            panFrameProbe = SessionMapFrameProbe()
+        case .ended, .cancelled, .failed:
+            isPanning = false
+            if let sample = panFrameProbe.finish() {
+                PerfTrace.event("session_interaction", "active_pan_render_cadence", fields: [
+                    "frames": sample.frames, "slowFrames": sample.slowFrames,
+                    "max_ms": sample.maximumGapMilliseconds
+                ])
+            }
+        default: break
+        }
+    }
+
+    var interactionGate = SessionMapInteractionGate()
+    var frameProbe = SessionMapFrameProbe()
+    var sessionMappingTask: Task<Void, Never>?
+    var sessionMappingGeneration = 0
+    var idleResumeTask: Task<Void, Never>?
     var farmLiveRefreshTask: Task<Void, Never>? = nil
     var farmLiveTargets: [FarmLiveAddressTarget] = []
     var farmLiveAllTargets: [FarmLiveAddressTarget] = []
@@ -808,7 +834,7 @@ enum LocationCardToolsAction {
     case enterEditMode
     case addHouse
     case addBuildingShape
-    case addUnit
+    case addAddress
     case attemptUnlinked
     case addManualAddress
     case reverseGeocodeAddress
@@ -816,12 +842,12 @@ enum LocationCardToolsAction {
     case resetHome
     case removeUnit
     case removeUnitAddress(UUID, String?)
-    case deleteUnit
-    case deleteAddress
+    case hideAddressPin(UUID)
+    case deleteAddress(UUID)
     case deleteParcel(String)
     case deleteBuilding
     case deleteWholeRow
-    case deleteAll(String)
+    case removeBuildingAndParcel(String)
 }
 
 enum LocationCardActionRowStyle: Equatable {
@@ -986,7 +1012,7 @@ private struct LocationCardActionRow: View {
                 )
 
                 LocationCardActionButton(
-                    icon: "wrench.and.screwdriver.fill",
+                    icon: "wrench.fill",
                     label: "Edit",
                     action: onEdit
                 )
@@ -1239,6 +1265,7 @@ fileprivate struct PendingManualAddressDraft: Identifiable {
     let hasParcelLink: Bool?
     let isParcelPlacement: Bool
     let isLiveFarmPlacement: Bool
+    let stackedAddressContext: BuildingAddressPickerContext?
 
     init(
         coordinate: CLLocationCoordinate2D,
@@ -1256,7 +1283,8 @@ fileprivate struct PendingManualAddressDraft: Identifiable {
         campaignParcelId: String? = nil,
         hasParcelLink: Bool? = nil,
         isParcelPlacement: Bool = false,
-        isLiveFarmPlacement: Bool = false
+        isLiveFarmPlacement: Bool = false,
+        stackedAddressContext: BuildingAddressPickerContext? = nil
     ) {
         self.coordinate = coordinate
         self.linkedBuildingId = linkedBuildingId
@@ -1274,6 +1302,7 @@ fileprivate struct PendingManualAddressDraft: Identifiable {
         self.hasParcelLink = hasParcelLink
         self.isParcelPlacement = isParcelPlacement
         self.isLiveFarmPlacement = isLiveFarmPlacement
+        self.stackedAddressContext = stackedAddressContext
     }
 }
 
@@ -1284,6 +1313,7 @@ fileprivate struct BuildingAddressPickerContext: Identifiable {
     let buildingIdentifiers: [String]
     let seedCoordinate: CLLocationCoordinate2D?
     let startsWithReverseGeocode: Bool
+    let stackedAddressIds: [UUID]?
     let parcelId: String?
     let parcelBuildingId: String?
     let liveTarget: FarmLiveAddressTarget?
@@ -1294,6 +1324,7 @@ fileprivate struct BuildingAddressPickerContext: Identifiable {
         buildingIdentifiers: [String],
         seedCoordinate: CLLocationCoordinate2D?,
         startsWithReverseGeocode: Bool = false,
+        stackedAddressIds: [UUID]? = nil,
         parcelId: String? = nil,
         parcelBuildingId: String? = nil,
         liveTarget: FarmLiveAddressTarget? = nil
@@ -1303,6 +1334,7 @@ fileprivate struct BuildingAddressPickerContext: Identifiable {
         self.buildingIdentifiers = buildingIdentifiers
         self.seedCoordinate = seedCoordinate
         self.startsWithReverseGeocode = startsWithReverseGeocode
+        self.stackedAddressIds = stackedAddressIds
         self.parcelId = parcelId
         self.parcelBuildingId = parcelBuildingId
         self.liveTarget = liveTarget
@@ -1618,7 +1650,7 @@ struct CampaignMapView: View {
     let farmCycleName: String?
     let farmExecutionContext: FarmExecutionContext?
     let initialFarmSessionType: FarmTouchType?
-    let farmSessionStartContextProvider: ((FarmTouchType) async -> FarmExecutionContext?)?
+    let farmSessionStartContextProvider: ((FarmTouchType) async throws -> FarmExecutionContext?)?
     let quickStartEnabled: Bool
     let initialCenter: CLLocationCoordinate2D?
     let showPreSessionStartButton: Bool
@@ -1674,10 +1706,6 @@ struct CampaignMapView: View {
         get { farmLiveMatchIndexStorage.farmLiveAllTargets }
         nonmutating set { farmLiveMatchIndexStorage.farmLiveAllTargets = newValue }
     }
-    @State private var farmTownhomeSaveTask: Task<Void, Never>?
-    @State private var farmTownhomeSavedTargets = Set<String>()
-    @State private var farmTownhomePendingTargets: [String: FarmLiveAddressTarget] = [:]
-    @State private var farmTownhomeAcceptedCandidates: [BuildingAddressCandidate] = []
     private var farmLiveGeometryKey: String? {
         get { farmLiveMatchIndexStorage.farmLiveGeometryKey }
         nonmutating set { farmLiveMatchIndexStorage.farmLiveGeometryKey = newValue }
@@ -1726,6 +1754,7 @@ struct CampaignMapView: View {
     /// When the location card shows multiple addresses, the user can pick one; this tracks the selected unit (nil = show list)
     @State private var selectedAddressIdForCard: UUID?
     @State private var showLocationCard = false
+    @State private var pendingAddressDeletions: Set<UUID> = []
     @State private var pendingAddressLink: (candidate: BuildingAddressCandidate, context: BuildingAddressPickerContext)?
     @State private var pendingAddressLinkError: String?
     @State private var farmLiveSelection: (target: FarmLiveAddressTarget, context: BuildingAddressPickerContext, candidate: BuildingAddressCandidate?, isResolving: Bool)?
@@ -1789,6 +1818,7 @@ struct CampaignMapView: View {
     @State private var keyboardHeight: CGFloat = 0
     /// Per-address visit statuses (populated from VisitsAPI and updated live via onStatusUpdated)
     @State private var coverageStatusesLoaded = false
+    @State private var savedProgressLoadFailed = false
     @State private var addressStatuses: [UUID: AddressStatus] = [:]
     @State private var addressStatusRows: [UUID: AddressStatusRow] = [:]
     @State private var workspaceCoverage: WorkspaceCoverageSnapshot?
@@ -1851,6 +1881,8 @@ struct CampaignMapView: View {
     @State private var lastLoadedDataKey: String?
     @State private var subscribedRealtimeCampaignId: UUID?
     @State private var isMapEditMode = false
+    @State private var immediateEditorGeometryGeneration: Int?
+    @State private var editorReconciliationTask: Task<Void, Never>?
     @State private var editorSelection: Set<CampaignMapItem> = []
     @State private var handledEditorGeometryGeneration: Int?
     @State private var editorFilter: CampaignMapSelectionFilter = .all
@@ -1860,12 +1892,14 @@ struct CampaignMapView: View {
     @State private var editorPreviewBuildingIDs: [String] = []
     @State private var editorTapToken = UUID()
     @State private var editorLastPreviewTime = Date.distantPast
+    @State private var showHiddenPins = false
     @State private var pendingEditorProposal: PendingCampaignMapEditProposal?
     @State private var showEditorSyncIssue = false
     @State private var editorPreviousPitch: CGFloat?
     @State private var activeMapEditTool: MapEditToolMode?
     @State private var manualShapeContext: ManualShapeContext?
     @State private var manualAddressPlacement: CLLocationCoordinate2D?
+    @State private var lastStackedDoorId: UUID?
     @State private var pendingManualAddressDraft: PendingManualAddressDraft?
     @State private var pendingManualAddressConfirmation: PendingManualAddressConfirmation?
     @State private var manualAddressConfirmationTask: Task<Void, Never>?
@@ -1891,9 +1925,17 @@ struct CampaignMapView: View {
     @State private var addBuildingHintVisible = false
     @State private var addBuildingHintDismissTask: Task<Void, Never>?
     @State private var locationCardReloadToken = 0
+    @State private var outcomeHistory: [UUID: LocationCardView.OutcomeEdit] = [:]
     @State private var reverseGeocodedAddressIds: Set<UUID> = []
     @State private var buildingAddressPickerContext: BuildingAddressPickerContext?
     @State private var hasRenderedVisibleBuildings = false
+    @State private var openingTestRenderedNumberCount = 0
+    @State private var openingTestUsableMilliseconds = -1
+    @State private var openingTestHasRenderedNumbers = false
+    @State private var openingTestLastNumberProbeTime: TimeInterval = 0
+    @State private var hasRenderedInitialFullFrame = false
+    @State private var initialFullFrameSourcesReadyAt: Date?
+    @State private var initialFullFrameWaitStartedAt = Date()
     @State private var showBuildingRenderPendingOverlay = false
     @State private var buildingRenderCheckTask: Task<Void, Never>?
     @State private var buildingRenderMonitoringStartedAt: Date?
@@ -1945,7 +1987,7 @@ struct CampaignMapView: View {
         farmCycleName: String? = nil,
         farmExecutionContext: FarmExecutionContext? = nil,
         initialFarmSessionType: FarmTouchType? = nil,
-        farmSessionStartContextProvider: ((FarmTouchType) async -> FarmExecutionContext?)? = nil,
+        farmSessionStartContextProvider: ((FarmTouchType) async throws -> FarmExecutionContext?)? = nil,
         quickStartEnabled: Bool = false,
         initialCenter: CLLocationCoordinate2D? = nil,
         showPreSessionStartButton: Bool = true,
@@ -1971,6 +2013,35 @@ struct CampaignMapView: View {
 
     var body: some View {
         campaignMapContent
+            .overlay {
+                SessionMilestoneOverlay(manager: sessionManager, isObstructed: milestonePresentationObstructed)
+            }
+            .overlay(alignment: .topLeading) {
+                Color.clear.frame(width: 1, height: 1)
+                    .accessibilityElement()
+                    .accessibilityLabel("Map status")
+                    .accessibilityIdentifier("campaign.map.status")
+                    .accessibilityValue("\(hasCompletedInitialFarmRender && !isInitialMapPreparing && !shouldShowInitialMapLoader && hasRenderedVisibleBuildings ? "ready" : "loading")-\(networkMonitor.isOnline ? "online" : "offline")")
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .topTrailing) {
+                #if DEBUG || FARM_OPENING_PROBE
+                if ProcessInfo.processInfo.environment["WOLFGRID_OPENING_TEST"] == "1" {
+                    Color.clear.frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel("Rendered house numbers")
+                        .accessibilityIdentifier("campaign.map.address-number-count")
+                        .accessibilityValue(String(openingTestRenderedNumberCount))
+                        .allowsHitTesting(false)
+                    Color.clear.frame(width: 1, height: 1)
+                        .accessibilityElement()
+                        .accessibilityLabel("Map opening milliseconds")
+                        .accessibilityIdentifier("campaign.map.opening-ms")
+                        .accessibilityValue(String(openingTestUsableMilliseconds))
+                        .allowsHitTesting(false)
+                }
+                #endif
+            }
             .task(id: campaignId) {
                 workspaceCoverage = nil
                 guard let id = UUID(uuidString: campaignId) else { return }
@@ -1986,6 +2057,16 @@ struct CampaignMapView: View {
                         .padding(.horizontal, 48).allowsHitTesting(false)
                 }
             }
+    }
+
+    private var milestonePresentationObstructed: Bool {
+        selectedBuilding != nil || selectedAddress != nil || selectedAddressIdForCard != nil ||
+        showLeadCaptureSheet || showTargetsSheet || showGoalSheet || showEndSessionConfirmation ||
+        showBackgroundGPSSheet || showBeaconSheet || showActiveSessionInfoSheet ||
+        showLiveSessionParticipants || showSessionChat || showQuickStartContactBook ||
+        liveSessionShareCode != nil || buildingAddressPickerContext != nil ||
+        pendingManualAddressDraft != nil || relocationSelection != nil || presentedSyncConflict != nil ||
+        isMapEditMode || sessionToolsExpanded || shouldCoverInitialCampaignMap
     }
 
     @MainActor private func refreshWorkspaceCoverage(_ id: UUID) async {
@@ -2106,7 +2187,7 @@ struct CampaignMapView: View {
            farmExecutionContext.campaignId.uuidString.caseInsensitiveCompare(campaignId) == .orderedSame {
             return farmExecutionContext
         }
-        guard let planned = uiState.plannedFarmExecution else { return nil }
+        guard farmSessionStartContextProvider == nil, let planned = uiState.plannedFarmExecution else { return nil }
         guard planned.campaignId.uuidString.caseInsensitiveCompare(campaignId) == .orderedSame else {
             return nil
         }
@@ -2122,6 +2203,12 @@ struct CampaignMapView: View {
     }
 
     private var activeFarmCycleContext: (number: Int, name: String?)? {
+        if farmSessionStartContextProvider != nil,
+           let active = matchingActiveFarmExecution,
+           let cycleNumber = active.cycleNumber {
+            return (cycleNumber, active.cycleName)
+        }
+
         if let farmCycleNumber {
             let resolvedName = farmCycleName
                 ?? matchingActiveFarmExecution?.cycleName
@@ -2467,6 +2554,12 @@ struct CampaignMapView: View {
     // Full-campaign geometry is unchanged by location, status and timer updates.
     // Route-scoped and inactive campaign snapshots retain their existing behavior.
     private var stableGeometryCacheKey: String? {
+        demoDerivedDataCache.preparation.value(for: "stableGeometryCacheKey") {
+            makeStableGeometryCacheKey()
+        }
+    }
+
+    private func makeStableGeometryCacheKey() -> String? {
         guard activeRouteWorkContext == nil,
               featuresService.isScopedToCampaign(campaignId),
               !sessionManager.isDemoSession else { return nil }
@@ -2516,10 +2609,12 @@ struct CampaignMapView: View {
     }
 
     private func resolvedAddressSessionTargets() -> [ResolvedCampaignTarget] {
-        let loaded = CampaignTargetResolver.addressTargets(from: visibleAddressFeatures)
-        guard loaded.isEmpty, !mapEditStore.hasEdits(campaignId),
-              let index = featuresService.compactFieldIndex(for: campaignId) else { return loaded }
-        return CampaignTargetResolver.addressTargets(from: index.campaign.records.addresses)
+        selectionGeometryValue("resolvedAddressTargets") {
+            let loaded = CampaignTargetResolver.addressTargets(from: visibleAddressFeatures)
+            guard loaded.isEmpty, !mapEditStore.hasEdits(campaignId),
+                  let index = featuresService.compactFieldIndex(for: campaignId) else { return loaded }
+            return CampaignTargetResolver.addressTargets(from: index.campaign.records.addresses)
+        }
     }
 
     private var preferredSessionTargets: [ResolvedCampaignTarget] {
@@ -2636,7 +2731,15 @@ struct CampaignMapView: View {
     }
 
     private var walkModeRoute: [CampaignAddress] {
-        demoDerivedDataCache.value(
+        // The observer and Walk Mode button read this even while walking is off.
+        // Timer/location publishes must not reformat every address on the main
+        // thread. Geometry revisions include address edits and membership changes.
+        if let key = stableGeometryCacheKey {
+            return demoDerivedDataCache.geometry.value(for: "walkModeRoute", key: key) {
+                uncached_walkModeRoute
+            }
+        }
+        return demoDerivedDataCache.value(
             for: "walkModeRoute",
             sessionID: sessionManager.isDemoSession ? sessionManager.sessionId : nil
         ) { uncached_walkModeRoute }
@@ -2745,16 +2848,11 @@ struct CampaignMapView: View {
             }
             .sheet(isPresented: $showGoalSheet) {
                 PreSessionGoalSheet(
-                    mode: preSessionSelectedMode,
-                    goalType: Binding(
-                        get: { effectivePreSessionGoalType },
-                        set: { updatePreSessionGoalType($0) }
-                    ),
-                    goalAmount: Binding(
-                        get: { effectivePreSessionGoalAmount },
-                        set: { updatePreSessionGoalAmount($0) }
-                    ),
-                    maxCountGoal: preSessionCountGoalCap
+                    mode: effectivePreSessionMode,
+                    goalType: effectivePreSessionGoalType,
+                    goalAmount: effectivePreSessionGoalAmount,
+                    maxCountGoal: preSessionCountGoalCap,
+                    onSave: updatePreSessionGoal
                 )
                 .presentationDetents([.height(420)])
                 .presentationDragIndicator(.visible)
@@ -2797,8 +2895,12 @@ struct CampaignMapView: View {
                     context: context,
                     liveSuggestions: !usesStandardPinsRenderer ? farmLiveSuggestions : nil,
                     onLink: { candidate in
-                        guard requireManualLinkWriteReadiness() else { return }
-                        beginAddressLink(candidate, context: context)
+                        if context.stackedAddressIds != nil {
+                            try await linkAddressCandidate(candidate, to: context)
+                        } else {
+                            guard requireManualLinkWriteReadiness() else { return }
+                            beginAddressLink(candidate, context: context)
+                        }
                     },
                     onCreateNew: {
                         createManualAddressFromPicker(context)
@@ -2845,18 +2947,53 @@ struct CampaignMapView: View {
                     campaignId: campaignId,
                     draft: draft,
                     onSaved: { response, coordinate, shouldCreateBuilding in
-                        handleManualAddressSaved(
-                            response: response,
-                            coordinate: coordinate,
-                            shouldCreateBuilding: shouldCreateBuilding,
-                            renderAsManualPin: draft.isParcelPlacement && draft.linkedBuildingId == nil && !shouldCreateBuilding,
-                            parcelMetadata: draft.hasParcelLink == true
-                                ? (draft.parcelId, draft.campaignParcelId, true) : nil
-                        )
+                        if let context = draft.stackedAddressContext {
+                            applyCreatedBuildingDoor(response, context: context, coordinate: coordinate)
+                        } else {
+                            handleManualAddressSaved(
+                                response: response,
+                                coordinate: coordinate,
+                                shouldCreateBuilding: shouldCreateBuilding,
+                                renderAsManualPin: draft.isParcelPlacement && draft.linkedBuildingId == nil && !shouldCreateBuilding,
+                                parcelMetadata: draft.hasParcelLink == true
+                                    ? (draft.parcelId, draft.campaignParcelId, true) : nil
+                            )
+                        }
                         pendingManualAddressDraft = nil
                         manualShapeContext = nil
                         manualAddressPlacement = nil
                         syncManualAddressPreview()
+                    },
+                    findSavedAddress: { input in
+                        let feature = try savedAddressForManualPlacement(input)
+                        if draft.isLiveFarmPlacement, draft.stackedAddressContext == nil,
+                           let building = draft.linkedBuildingId, draft.parcelId == nil, draft.campaignParcelId == nil,
+                           parcelMetadata(containing: draft.coordinate) == nil {
+                            let id = feature.flatMap { ($0.properties.id ?? $0.id).flatMap(UUID.init(uuidString:)) }
+                            _ = try checkSingleRoofAddress(id, identifiers: [building])
+                        }
+                        if let context = draft.stackedAddressContext,
+                           let feature, let id = (feature.properties.id ?? feature.id).flatMap(UUID.init(uuidString:)) {
+                            try ensureNewStackedAddress(id, context: context)
+                        }
+                        return feature
+                    },
+                    moveSavedAddress: { feature in
+                        guard let context = draft.stackedAddressContext else {
+                            return try moveSavedAddressForManualPlacement(feature, draft: draft)
+                        }
+                        guard let address = addressTapResult(from: feature) else { throw CampaignMapEditError.invalidSelection }
+                        try persistStackedAddress(address.addressId, context: context)
+                        return address
+                    },
+                    onMoved: { address in
+                        if let context = draft.stackedAddressContext {
+                            finishStackingDoor(address.addressId, context: context)
+                        } else {
+                            farmLiveSelection = nil
+                            locationCardReloadToken += 1
+                            presentAddressSelection(address)
+                        }
                     },
                     onCancelled: {
                         manualAddressReverseGeocodeTask?.cancel()
@@ -3169,8 +3306,11 @@ struct CampaignMapView: View {
                 maybePresentPendingLiveInviteHandoff()
             }
             .onDisappear {
+                layerManager?.cancelTownhomeViewportPreparation()
+                editorReconciliationTask?.cancel()
+                farmLiveMatchIndexStorage.idleResumeTask?.cancel()
+                farmLiveMatchIndexStorage.idleResumeTask = nil
                 farmLiveRefreshTask?.cancel()
-                farmTownhomeSaveTask?.cancel()
                 farmLiveSuggestions.close()
                 farmLiveSelection = nil
                 farmLiveTargets = []
@@ -3189,6 +3329,7 @@ struct CampaignMapView: View {
                 mapDataUpdateTask?.cancel()
                 mapDataUpdateWorkerID = nil
                 mapDataUpdatePending = false
+                farmLiveMatchIndexStorage.sessionMappingTask?.cancel()
                 sessionRehydrationTask?.cancel()
                 demoVideoRecorder.cancel()
                 OfflinePreloadCoordinator.shared.endForegroundMap(offlineForegroundToken)
@@ -3206,6 +3347,7 @@ struct CampaignMapView: View {
                 initialMapReadyHardTimeoutTask = nil
                 initialMapReadyCompletionScheduled = false
                 mapDataUpdateTask?.cancel()
+                farmLiveMatchIndexStorage.sessionMappingTask?.cancel()
                 sessionRehydrationTask?.cancel()
                 isSessionRehydrationPending = false
                 postLinkCampaignDataRefreshTask?.cancel()
@@ -3258,9 +3400,10 @@ struct CampaignMapView: View {
                     PerfTrace.event("farm_live", "repair_evidence_unavailable")
                 }
             }
+            .onChange(of: hasRenderedVisibleBuildings) { _, rendered in
+                if rendered { scheduleFarmLiveSuggestions() }
+            }
             .task(id: campaignId) {
-                // Work completion must not publish the entire map view for each
-                // temporary label. Mapbox owns the label source independently.
                 farmLiveSuggestions.onCompletion = { scheduleFarmLiveSuggestions(immediate: true) }
                 while !Task.isCancelled {
                     scheduleFarmLiveSuggestions()
@@ -3311,22 +3454,17 @@ struct CampaignMapView: View {
                     return
                 }
                 handledEditorGeometryGeneration = geometryGeneration
-                if farmLiveRenderedGeometryGeneration != geometryGeneration {
-                    lastLayerVisibilitySignature = nil
-                    updateMapData()
-                } else {
-                    PerfTrace.event("farm_live", "full_map_refresh_avoided")
-                }
-                if editorDrag == nil {
-                    // Automatic placements already advanced this relationship map.
-                    if farmLiveAppliedGeometryGeneration != geometryGeneration { refreshEditorLinkMap() }
-                    if featuresService.hasLoadedCampaignData(campaignId: campaignId), sessionManager.sessionId != nil,
-                       sessionManager.campaignId == UUID(uuidString: campaignId) {
-                        let targets = sessionTargets(for: sessionManager.sessionMode)
-                        sessionManager.applyMapCorrectionTargets(targets)
-                        refreshSessionTargetMappings(for: targets)
-                        refreshParcelAutoCompleteTargetsForCurrentSession()
+                editorReconciliationTask?.cancel()
+                if immediateEditorGeometryGeneration == geometryGeneration {
+                    // Let Mapbox display the small pin update before rebuilding
+                    // territory relationships and session targets on a large farm.
+                    editorReconciliationTask = Task { @MainActor in
+                        do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                        guard demoMapIsVisible, mapEditStore.geometryGeneration == geometryGeneration else { return }
+                        reconcileEditorGeometry(geometryGeneration)
                     }
+                } else {
+                    reconcileEditorGeometry(geometryGeneration)
                 }
             }
             .onChange(of: isMapEditMode) { _, editing in sessionManager.setMapEditing(editing) }
@@ -3425,9 +3563,6 @@ struct CampaignMapView: View {
             .onChange(of: sessionManager.locationAuthorizationStatus) { _, newStatus in
                 handleLocationAuthorizationChange(newStatus)
             }
-            .onChange(of: sessionManager.pathCoordinates.count) { _, _ in
-                updateSessionPathOnMap()
-            }
             .onReceive(sessionManager.$currentLocation) { _ in
                 enableDefaultCampaignLocationFollowIfNeeded()
                 updateCampaignLocationFollowCameraIfNeeded(force: false)
@@ -3435,13 +3570,11 @@ struct CampaignMapView: View {
             .onReceive(sessionManager.$headingPresentationState) { _ in
                 updateCampaignLocationFollowCameraIfNeeded(force: false)
             }
-            .onChange(of: sessionManager.isDemoSession) { _, _ in
-                updateSessionPathOnMap()
-            }
             .onChange(of: sessionManager.isEndingSession) { _, isEnding in
                 if !isEnding { maybeStartDemoSession() }
             }
             .onChange(of: sessionManager.sessionId) { _, new in
+                outcomeHistory.removeAll()
                 sessionUsesGoogle2D = false
                 renderer2DOverride = nil
                 #if DEBUG
@@ -3450,7 +3583,6 @@ struct CampaignMapView: View {
                 googleRendererCamera = nil
                 previous3DRendererCamera = nil
                 shouldRestoreCameraAfter3DSwitch = false
-                updateSessionPathOnMap()
                 if new == nil {
                     resetCampaignMapCameraMode()
                     campaignMapFollowInitializedSessionId = nil
@@ -3750,7 +3882,16 @@ struct CampaignMapView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .top) {
-            if coverageMode {
+            if savedProgressLoadFailed {
+                Button {
+                    scheduleLoadedStatusesRefresh(forceRefresh: true)
+                } label: {
+                    Text("Couldn’t load saved progress — retry")
+                        .font(.subheadline.weight(.semibold)).padding(12)
+                        .foregroundStyle(.white).background(.black.opacity(0.9), in: Capsule())
+                }
+                .padding(.top, mapTopControlsPinnedTopPadding + 52)
+            } else if coverageMode {
                 Text(coverageLabel)
                     .font(.system(size: 14, weight: .semibold).monospacedDigit())
                     .foregroundColor(.white)
@@ -4118,6 +4259,7 @@ struct CampaignMapView: View {
                     campaignId: campaignId,
                     markers: standardMapMarkers,
                     pathCoordinates: sessionManager.pathCoordinates,
+                    pathSegments: sessionManager.renderPathSegments(),
                     boundaryCoordinates: quickStartEnabled ? [] : campaignBoundaryCoordinates,
                     fallbackCenter: fallbackMapCenter,
                     initialCamera: googleRendererCamera,
@@ -4373,6 +4515,7 @@ struct CampaignMapView: View {
                         .disabled(!sessionManager.isDemoSession && sessionManager.isEndingSession)
                         .opacity(!sessionManager.isDemoSession && sessionManager.isEndingSession ? 0.7 : 1)
                     }
+                    LocationQualityBanner(sessionManager: sessionManager)
                     if quickStartEnabled {
                         quickStartContactBookButton
                     }
@@ -5054,6 +5197,7 @@ struct CampaignMapView: View {
                     selectionCount: editorSelection.count,
                     canUndo: mapEditStore.canUndo(campaignId),
                     canUnlink: editorCanUnlink,
+                    canHidePins: !editorSelection.isEmpty && editorSelection.allSatisfy { $0.kind == .address },
                     moving: activeMapEditTool == .move,
                     adding: activeMapEditTool == .addHouse,
                     canContinueAdding: manualAddressPlacement != nil,
@@ -5067,6 +5211,8 @@ struct CampaignMapView: View {
                     continueAdding: continueEditorAdd,
                     unlink: unlinkEditorAddress,
                     delete: deleteEditorSelection,
+                    hidePins: { hideEditorPins(editorSelection) },
+                    showHiddenPins: { showHiddenPins = true },
                     undo: undoEditorChange,
                     clear: clearEditorSelection,
                     retry: { showEditorSyncIssue = true },
@@ -5076,6 +5222,7 @@ struct CampaignMapView: View {
                 .padding(.bottom, 18)
             }
             .transition(.move(edge: .bottom).combined(with: .opacity))
+            .sheet(isPresented: $showHiddenPins) { hiddenPinsSheet }
             .sheet(item: $pendingEditorProposal, onDismiss: { mapEditStore.preview(campaignId, changes: nil) }) { pending in
                 CampaignMapLinkChoiceSheet(proposal: pending.proposal, save: { choices in
                     if saveEditorProposal(pending.proposal.choosing(choices)), activeMapEditTool == .move {
@@ -5190,7 +5337,12 @@ struct CampaignMapView: View {
                     guard !isBusy, hasTargets else { return }
                     HapticManager.light()
                     if let plannedStartContext {
-                        startPlannedFarmSession(campaignId: campaignId, context: plannedStartContext)
+                        startPlannedFarmSession(
+                            campaignId: campaignId,
+                            context: plannedStartContext,
+                            goalType: selectedGoalType,
+                            goalAmount: effectivePreSessionGoalAmount
+                        )
                     } else if farmTypeProvider != nil {
                         startFarmTypedSession(campaignId: campaignId, type: selectedFarmType)
                     } else {
@@ -5228,10 +5380,8 @@ struct CampaignMapView: View {
                 .disabled(isBusy || !hasTargets)
                 .layoutPriority(1)
 
-                if plannedStartContext == nil {
-                    preSessionGoalButton(isBusy: isBusy, controlHeight: sideControlHeight)
-                        .frame(width: sideControlWidth)
-                }
+                preSessionGoalButton(isBusy: isBusy, controlHeight: sideControlHeight)
+                    .frame(width: sideControlWidth)
             }
             .padding(.horizontal, trayInnerHorizontalPadding)
             .padding(.bottom, preSessionTrayExpanded ? 8 : 10)
@@ -5484,12 +5634,13 @@ struct CampaignMapView: View {
     }
 
     private func preSessionGoalButton(isBusy: Bool, controlHeight: CGFloat) -> some View {
+        let canSetGoal = isManualStandardQuickStart || !sessionTargets(for: effectivePreSessionMode).isEmpty
         return Button {
-            guard !isBusy, (isManualStandardQuickStart || !sessionTargets(for: effectivePreSessionMode).isEmpty) else { return }
+            guard !isBusy, canSetGoal else { return }
             HapticManager.light()
             showGoalSheet = true
         } label: {
-            Text("Target")
+            Text("Target \(preSessionGoalPillValue)")
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
@@ -5500,7 +5651,9 @@ struct CampaignMapView: View {
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(isBusy || sessionTargets(for: effectivePreSessionMode).isEmpty)
+        .accessibilityLabel("Target")
+        .accessibilityValue(effectivePreSessionGoalType.formattedGoalAmount(effectivePreSessionGoalAmount))
+        .disabled(isBusy || !canSetGoal)
     }
 
     private func preSessionActionRow(
@@ -5631,41 +5784,13 @@ struct CampaignMapView: View {
         }
     }
 
-    private func updatePreSessionGoalType(_ goalType: GoalType) {
-        switch preSessionSelectedMode {
+    private func updatePreSessionGoal(mode: SessionMode, goalType: GoalType, amount: Int) {
+        switch mode {
         case .doorKnocking:
-            let allowed = GoalType.goalPickerCases(for: .doorKnocking)
-            guard allowed.contains(goalType) else { return }
             preSessionDoorGoalType = goalType
-            preSessionDoorGoalAmount = goalType.normalizedAmount(
-                preSessionDoorGoalAmount ?? goalType.defaultAmount(for: .doorKnocking, targetCount: preSessionCountGoalCap),
-                for: .doorKnocking,
-                targetCount: preSessionCountGoalCap
-            )
+            preSessionDoorGoalAmount = amount
         case .flyer:
-            preSessionFlyerTimeGoalMinutes = GoalType.time.normalizedAmount(
-                preSessionFlyerTimeGoalMinutes,
-                for: .flyer,
-                targetCount: preSessionCountGoalCap
-            )
-        }
-    }
-
-    private func updatePreSessionGoalAmount(_ amount: Int) {
-        switch preSessionSelectedMode {
-        case .doorKnocking:
-            let goalType = effectivePreSessionGoalType
-            preSessionDoorGoalAmount = goalType.normalizedAmount(
-                amount,
-                for: .doorKnocking,
-                targetCount: preSessionCountGoalCap
-            )
-        case .flyer:
-            preSessionFlyerTimeGoalMinutes = GoalType.time.normalizedAmount(
-                amount,
-                for: .flyer,
-                targetCount: preSessionCountGoalCap
-            )
+            preSessionFlyerTimeGoalMinutes = amount
         }
     }
 
@@ -5724,11 +5849,24 @@ struct CampaignMapView: View {
 
         preSessionSelectedFarmType = type
         preSessionSelectedMode = mode
+        let goalType = effectivePreSessionGoalType
+        let goalAmount = effectivePreSessionGoalAmount
         pendingFarmSessionType = type
 
         let trace = PerfTrace.begin("session_start", "farm_start_button_context", fields: ["campaign": campaignId.uuidString])
         Task {
-            let context = await farmSessionStartContextProvider(type)
+            let context: FarmExecutionContext?
+            do {
+                context = try await farmSessionStartContextProvider(type)
+            } catch {
+                trace.end(status: "failed")
+                await MainActor.run {
+                    pendingFarmSessionType = nil
+                    sessionStartGateMessage = error.localizedDescription
+                    showSessionStartGateAlert = true
+                }
+                return
+            }
             trace.end(status: context == nil ? "failed" : "ready")
             await MainActor.run {
                 pendingFarmSessionType = nil
@@ -5737,7 +5875,12 @@ struct CampaignMapView: View {
                     showSessionStartGateAlert = true
                     return
                 }
-                startPlannedFarmSession(campaignId: campaignId, context: context)
+                startPlannedFarmSession(
+                    campaignId: campaignId,
+                    context: context,
+                    goalType: goalType,
+                    goalAmount: goalAmount
+                )
             }
         }
     }
@@ -5870,6 +6013,8 @@ struct CampaignMapView: View {
                 startPlannedFarmSession(
                     campaignId: request.campaignId,
                     context: farmExecutionContext,
+                    goalType: request.goalType,
+                    goalAmount: request.goalAmount,
                     skipGPSDisclaimer: true,
                     gpsProximityEnabledOverride: request.gpsProximityEnabled
                 )
@@ -5986,6 +6131,8 @@ struct CampaignMapView: View {
     private func startPlannedFarmSession(
         campaignId: UUID,
         context: FarmExecutionContext,
+        goalType: GoalType,
+        goalAmount: Int,
         skipGPSDisclaimer: Bool = false,
         gpsProximityEnabledOverride: Bool? = nil
     ) {
@@ -5993,14 +6140,11 @@ struct CampaignMapView: View {
         let gpsProximityEnabled = gpsProximityEnabledOverride ?? effectiveGPSProximityEnabled
         let mode = context.sessionMode
         let targets = sessionTargets(for: mode)
-        let goalType = mode.defaultGoalType
-        let goalAmount = 0
         guard !targets.isEmpty else { return }
         OfflinePreloadCoordinator.shared.pauseForForegroundWork(
             reason: "planned_session_start_gate",
             campaignId: campaignId.uuidString
         )
-        prepareCampaignForFieldUse(campaignId: campaignId.uuidString)
 
         if !skipGPSDisclaimer, gpsProximityAvailableForCampaign && sessionManager.gpsEnabled && preSessionGPSProximityEnabled {
             beginSessionStart(
@@ -6038,33 +6182,20 @@ struct CampaignMapView: View {
             }
             scheduleLayerVisibilityReassert()
 
-            Task {
-                if let reason = await CampaignsAPI.shared.sessionStartBlockReason(campaignId: campaignId) {
-                    await MainActor.run {
-                        quickStartStartingMode = nil
-                        quickStartStartingSharedLive = false
-                        sessionStartGateMessage = reason
-                        showSessionStartGateAlert = true
-                    }
-                    return
+            startBuildingSession(
+                campaignId: campaignId,
+                targets: targets,
+                gpsProximityEnabled: gpsProximityEnabled,
+                mode: mode,
+                goalType: goalType,
+                goalAmount: goalAmount,
+                routeAssignmentId: activeRouteWorkContext?.assignmentId,
+                farmExecutionContext: context,
+                onFinished: {
+                    quickStartStartingMode = nil
+                    quickStartStartingSharedLive = false
                 }
-
-                startBuildingSession(
-                    campaignId: campaignId,
-                    targets: targets,
-                    gpsProximityEnabled: gpsProximityEnabled,
-                    mode: mode,
-                    goalType: goalType,
-                    goalAmount: goalAmount,
-                    routeAssignmentId: activeRouteWorkContext?.assignmentId,
-                    skipProvisionGate: true,
-                    farmExecutionContext: context,
-                    onFinished: {
-                        quickStartStartingMode = nil
-                        quickStartStartingSharedLive = false
-                    }
-                )
-            }
+            )
         case .denied, .restricted:
             locationPermissionAlertMessage = locationPermissionMessage(for: mode)
             showLocationPermissionAlert = true
@@ -6442,16 +6573,6 @@ struct CampaignMapView: View {
                     $0.visibility = .constant(shouldShowBuildings && !visibleBuildingFeatures.isEmpty ? .visible : .none)
                 }
             }
-            if hasManualPinBaseLayer {
-                try? map.updateLayer(withId: MapLayerManager.manualPinBaseLayerId, type: ModelLayer.self) {
-                    $0.visibility = .constant(.visible)
-                }
-            }
-            if hasManualPinLayer {
-                try? map.updateLayer(withId: MapLayerManager.manualPinLayerId, type: ModelLayer.self) {
-                    $0.visibility = .constant(.visible)
-                }
-            }
             manager.updateAddressHouseIconVisibility(
                 isVisible: !isCampaignStandardPinsMode && hasAddressHouseIconLayer && showAddressLayerWithBuildings
             )
@@ -6493,16 +6614,6 @@ struct CampaignMapView: View {
             if hasTownhomeOverlayLayer {
                 try? map.updateLayer(withId: MapLayerManager.townhomeOverlayLayerId, type: FillExtrusionLayer.self) {
                     $0.visibility = .constant(.none)
-                }
-            }
-            if hasManualPinBaseLayer {
-                try? map.updateLayer(withId: MapLayerManager.manualPinBaseLayerId, type: ModelLayer.self) {
-                    $0.visibility = .constant(.visible)
-                }
-            }
-            if hasManualPinLayer {
-                try? map.updateLayer(withId: MapLayerManager.manualPinLayerId, type: ModelLayer.self) {
-                    $0.visibility = .constant(.visible)
                 }
             }
             manager.updateAddressHouseIconVisibility(isVisible: !isCampaignStandardPinsMode && hasAddressHouseIconLayer)
@@ -6645,16 +6756,13 @@ struct CampaignMapView: View {
                     ?? linkedAddressIdsForCard.first
                     ?? (cachedLinkedAddressIdsForCard == nil ? building.addressId.flatMap { UUID(uuidString: $0) } : nil)
             )
+            let addressForCard = selectedAddress.flatMap { $0.addressId == resolvedAddrId ? $0 : nil }
             let resolvedAddrText = shouldShowAddressList ? buildingAddressHint : (
                 nonEmptyAddressText(
-                    formatted: selectedAddress?.formatted,
-                    houseNumber: selectedAddress?.houseNumber,
-                    streetName: selectedAddress?.streetName
-                ) ?? (cachedLinkedAddressIdsForCard == nil ? nonEmptyAddressText(
-                    formatted: building.addressText,
-                    houseNumber: building.houseNumber,
-                    streetName: building.streetName
-                ) : nil)
+                    formatted: addressForCard?.formatted,
+                    houseNumber: addressForCard?.houseNumber,
+                    streetName: addressForCard?.streetName
+                ) ?? (building.addressId.flatMap(UUID.init(uuidString:)) == resolvedAddrId ? buildingAddressHint : nil)
             )
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
@@ -6662,6 +6770,7 @@ struct CampaignMapView: View {
                     gersId: gersIdString,
                     campaignId: campId,
                     sessionId: sessionManager.sessionId,
+                    isTeamSession: sessionManager.activeSharedLiveSessionId != nil,
                     farmExecutionContext: matchingActiveFarmExecution ?? matchingPlannedFarmExecution,
                     addressId: resolvedAddrId,
                     addressText: resolvedAddrText,
@@ -6669,6 +6778,7 @@ struct CampaignMapView: View {
                     linkedAddressIds: linkedAddressIdsForCard,
                     selectionAddressIds: selectedParcelAddressIds,
                     preferredAddressId: selectedAddressIdForCard,
+                    newestDoorId: lastStackedDoorId,
                     buildingSource: building.source,
                     addressSource: selectedAddress?.source,
                     parcelId: selectedAddress?.parcelId,
@@ -6684,7 +6794,6 @@ struct CampaignMapView: View {
                     manualPinOwnerUserId: resolvedAddrId.flatMap { manualPinOwnerUserId(for: $0) },
                     sessionTargetIdForAddress: sessionTargetIdForAddress,
                     actionRowStyle: .campaignTools,
-                    showsFarmDeleteAll: isFarmMap,
                     allowsManualLinkActions: cardAllowsManualLinkActions,
                     quickStartContactBookMode: quickStartEnabled,
                     initialActionIntent: resolvedAddrId.flatMap { houseCardInitialActionIntents[$0] },
@@ -6712,6 +6821,13 @@ struct CampaignMapView: View {
                     onStatusUpdated: { addressId, status in
                         handleLocationCardStatusUpdated(addressId: addressId, status: status, gersId: gersIdString)
                     },
+                    outcomeHistory: $outcomeHistory,
+                    onOutcomeRestored: { addressId, status, sessionOutcome in
+                        handleLocationCardStatusUpdated(
+                            addressId: addressId, status: status, gersId: gersIdString,
+                            restoredSessionOutcome: sessionOutcome
+                        )
+                    },
                     onHomeStateUpdated: { row in
                         applyHomeStateRow(row)
                         refreshTownhomeStatusOverlay(statusOnly: true)
@@ -6719,15 +6835,17 @@ struct CampaignMapView: View {
                     onInitialActionIntentApplied: { addressId in
                         houseCardInitialActionIntents[addressId] = nil
                     },
+                    onAddUnit: { unit in
+                        try await addInlineBuildingUnit(unit, building: building, address: selectedAddress)
+                    },
                     onToolsAction: { action in
                         guard requireManualLinkWriteReadiness() else { return }
                         let currentAddress = selectedAddress
-                        let context = prepareManualShapeContext(building: building, address: currentAddress)
                         switch action {
                         case .enterEditMode:
-                            enterMapEditMode(with: context)
+                            enterMapEditMode(with: prepareManualShapeContext(building: building, address: currentAddress))
                         case .addHouse:
-                            startAddHouseFlow(with: context)
+                            startAddHouseFlow(with: prepareManualShapeContext(building: building, address: currentAddress))
                         case .addBuildingShape:
                             let addressForShape = currentAddress ?? resolvedAddrId.map { addressId in
                                 MapLayerManager.AddressTapResult(
@@ -6747,8 +6865,8 @@ struct CampaignMapView: View {
                             } else {
                                 manualShapeMessage = "Select an address before adding a building shape."
                             }
-                        case .addUnit:
-                            presentAddressPicker(building: building, address: currentAddress)
+                        case .addAddress:
+                            presentAddressPicker(building: building, address: currentAddress, stacksAddress: true)
                         case .attemptUnlinked:
                             Task {
                                 await resolveAndPersistUnlinkedAttempt(building: building, address: currentAddress)
@@ -6769,22 +6887,18 @@ struct CampaignMapView: View {
                             }
                         case .removeUnitAddress(let addressId, let fallbackBuildingId):
                             handleRemoveUnit(addressId: addressId, building: building, fallbackBuildingId: fallbackBuildingId)
-                        case .deleteUnit:
-                            if let currentAddress {
-                                handleDeleteManualUnit(currentAddress, building: building)
-                            }
-                        case .deleteAddress:
-                            if let currentAddress {
-                                handleDeleteAddress(currentAddress)
-                            }
+                        case .hideAddressPin(let id):
+                            hideAddressPinFromCard(id)
+                        case .deleteAddress(let addressId):
+                            handleDeleteAddress(addressId)
                         case .deleteParcel(let parcelId):
                             handleDeleteParcel(parcelId: parcelId, address: currentAddress)
                         case .deleteBuilding:
                             handleDeleteBuilding(building: building, address: currentAddress)
                         case .deleteWholeRow:
                             handleDeleteBuilding(building: building, address: currentAddress)
-                        case .deleteAll(let parcelId):
-                            handleDeleteAll(building: building, address: currentAddress, parcelId: parcelId)
+                        case .removeBuildingAndParcel(let parcelId):
+                            handleRemoveBuildingAndParcel(building: building, address: currentAddress, parcelId: parcelId)
                         }
                     }
                 )
@@ -6798,23 +6912,27 @@ struct CampaignMapView: View {
                   let address = selectedAddress,
                   let campId = UUID(uuidString: campaignId) {
             let gersIdString = address.buildingGersId ?? address.gersId ?? ""
+            let linkedIds = selectedParcelAddressIds ?? cachedLinkedAddressIds(for: [gersIdString])
+                ?? selectedBuilding?.addressUUIDs ?? []
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
                 LocationCardView(
                     gersId: gersIdString,
                     campaignId: campId,
                     sessionId: sessionManager.sessionId,
+                    isTeamSession: sessionManager.activeSharedLiveSessionId != nil,
                     farmExecutionContext: matchingActiveFarmExecution ?? matchingPlannedFarmExecution,
-                    addressId: selectedParcelAddressIds.map { $0.count > 1 && selectedAddressIdForCard == nil } == true ? nil : address.addressId,
+                    addressId: linkedIds.count > 1 && selectedAddressIdForCard == nil ? nil : address.addressId,
                     addressText: nonEmptyAddressText(
                         formatted: address.formatted,
                         houseNumber: address.houseNumber,
                         streetName: address.streetName
                     ),
                     buildingIdentifiers: selectedBuilding?.buildingIdentifierCandidates ?? [address.buildingGersId, address.gersId].compactMap { $0 },
-                    linkedAddressIds: selectedParcelAddressIds ?? selectedBuilding?.addressUUIDs ?? [],
+                    linkedAddressIds: linkedIds,
                     selectionAddressIds: selectedParcelAddressIds,
                     preferredAddressId: selectedAddressIdForCard,
+                    newestDoorId: lastStackedDoorId,
                     buildingSource: selectedBuilding?.source,
                     addressSource: address.source,
                     parcelId: address.parcelId,
@@ -6829,7 +6947,6 @@ struct CampaignMapView: View {
                     manualPinOwnerUserId: manualPinOwnerUserId(for: address.addressId),
                     sessionTargetIdForAddress: sessionTargetIdForAddress,
                     actionRowStyle: .campaignTools,
-                    showsFarmDeleteAll: isFarmMap,
                     allowsManualLinkActions: canPersistManualLinkWrites,
                     quickStartContactBookMode: quickStartEnabled,
                     initialActionIntent: houseCardInitialActionIntents[address.addressId],
@@ -6870,6 +6987,13 @@ struct CampaignMapView: View {
                     onStatusUpdated: { addressId, status in
                         handleLocationCardStatusUpdated(addressId: addressId, status: status, gersId: gersIdString)
                     },
+                    outcomeHistory: $outcomeHistory,
+                    onOutcomeRestored: { addressId, status, sessionOutcome in
+                        handleLocationCardStatusUpdated(
+                            addressId: addressId, status: status, gersId: gersIdString,
+                            restoredSessionOutcome: sessionOutcome
+                        )
+                    },
                     onHomeStateUpdated: { row in
                         applyHomeStateRow(row)
                         refreshTownhomeStatusOverlay(statusOnly: true)
@@ -6877,21 +7001,23 @@ struct CampaignMapView: View {
                     onInitialActionIntentApplied: { addressId in
                         houseCardInitialActionIntents[addressId] = nil
                     },
+                    onAddUnit: { unit in
+                        try await addInlineBuildingUnit(unit, building: selectedBuilding, address: address)
+                    },
                     onToolsAction: { action in
                         guard requireManualLinkWriteReadiness() else { return }
                         let currentBuilding = selectedBuilding
-                        let context = prepareManualShapeContext(building: currentBuilding, address: address)
                         switch action {
                         case .enterEditMode:
-                            enterMapEditMode(with: context)
+                            enterMapEditMode(with: prepareManualShapeContext(building: currentBuilding, address: address))
                         case .addHouse:
-                            startAddHouseFlow(with: context)
+                            startAddHouseFlow(with: prepareManualShapeContext(building: currentBuilding, address: address))
                         case .addBuildingShape:
                             Task {
                                 await addFallbackBuildingShape(for: address)
                             }
-                        case .addUnit:
-                            presentAddressPicker(building: currentBuilding, address: address)
+                        case .addAddress:
+                            presentAddressPicker(building: currentBuilding, address: address, stacksAddress: true)
                         case .attemptUnlinked:
                             Task {
                                 await resolveAndPersistUnlinkedAttempt(building: currentBuilding, address: address)
@@ -6913,18 +7039,18 @@ struct CampaignMapView: View {
                             handleRemoveUnit(address, building: currentBuilding)
                         case .removeUnitAddress(let addressId, let fallbackBuildingId):
                             handleRemoveUnit(addressId: addressId, building: currentBuilding, fallbackBuildingId: fallbackBuildingId)
-                        case .deleteUnit:
-                            handleDeleteManualUnit(address, building: currentBuilding)
-                        case .deleteAddress:
-                            handleDeleteAddress(address)
+                        case .hideAddressPin(let id):
+                            hideAddressPinFromCard(id)
+                        case .deleteAddress(let addressId):
+                            handleDeleteAddress(addressId)
                         case .deleteParcel(let parcelId):
                             handleDeleteParcel(parcelId: parcelId, address: address)
                         case .deleteBuilding:
                             handleDeleteBuilding(building: currentBuilding, address: address)
                         case .deleteWholeRow:
                             handleDeleteBuilding(building: currentBuilding, address: address)
-                        case .deleteAll(let parcelId):
-                            handleDeleteAll(building: currentBuilding, address: address, parcelId: parcelId)
+                        case .removeBuildingAndParcel(let parcelId):
+                            handleRemoveBuildingAndParcel(building: currentBuilding, address: address, parcelId: parcelId)
                         }
                     }
                 )
@@ -6953,7 +7079,8 @@ struct CampaignMapView: View {
         let farmPreparing = isFarm && featuresService.error == nil &&
             (featuresService.isLoading || isInitialMapPreparing || !hasCompletedInitialFarmRender || isSessionRehydrationPending)
         let shouldShowLoader = shouldShowInitialMapLoader
-        let farmFailed = isFarm && !featuresService.isLoading && featuresService.error != nil && !hasFirstCampaignDrawData
+        let farmFailed = isFarmMap && !featuresService.isLoading && featuresService.error != nil
+            && !featuresService.hasUsableCampaignData(campaignId: campaignId)
         if farmFailed {
             VStack(spacing: 12) {
                 Text("Couldn’t load the farm map").font(.flyrHeadline).foregroundColor(mapLoaderTextColor)
@@ -7060,6 +7187,9 @@ struct CampaignMapView: View {
     private func resetInitialMapReadiness(layersAlreadyInstalled: Bool = false) {
         isInitialMapPreparing = true
         hasCompletedInitialFarmRender = false
+        hasRenderedInitialFullFrame = false
+        initialFullFrameSourcesReadyAt = nil
+        initialFullFrameWaitStartedAt = Date()
         hasInstalledInitialCampaignLayers = layersAlreadyInstalled
         initialMapReadyCompletionScheduled = false
         initialMapReadyFallbackTask?.cancel()
@@ -7146,6 +7276,17 @@ struct CampaignMapView: View {
         withAnimation(.easeInOut(duration: 0.22)) {
             isInitialMapPreparing = false
         }
+        #if DEBUG || FARM_OPENING_PROBE
+        if ProcessInfo.processInfo.environment["WOLFGRID_OPENING_TEST"] == "1" {
+            // An idle map can stop producing callbacks before the readiness
+            // transition completes. Query the existing rendered frame after
+            // that transition instead of waiting for unrelated future work.
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(230))
+                if let mapView { updateOpeningTestRenderedNumberCount(mapView) }
+            }
+        }
+        #endif
     }
 
     private func setupMap(_ map: MapView) {
@@ -7205,7 +7346,6 @@ struct CampaignMapView: View {
             syncManualAddressPreview()
             flyToCampaignCenterIfNeeded(map: map)
             updateSummarySnapshotCamera()
-            updateSessionPathOnMap()
             updateDemoTargetPulseOnMap()
             manager.updateTeammatePresence(
                 visibleTeammates(from: sharedLiveCanvassingService.teammates),
@@ -7236,8 +7376,55 @@ struct CampaignMapView: View {
             installCampaignLayersForCurrentStyle()
         }.store(in: &cancellables)
 
+        #if DEBUG || FARM_OPENING_PROBE
+        map.gestures.panGestureRecognizer.removeTarget(farmLiveMatchIndexStorage,
+            action: #selector(FarmLiveMatchIndexStorage.panChanged(_:)))
+        map.gestures.panGestureRecognizer.addTarget(farmLiveMatchIndexStorage,
+            action: #selector(FarmLiveMatchIndexStorage.panChanged(_:)))
+        #endif
+        map.mapboxMap.onRenderFrameFinished.observe { frame in
+            #if DEBUG || FARM_OPENING_PROBE
+            farmLiveMatchIndexStorage.panFrameProbe.recordFrame(
+                at: ProcessInfo.processInfo.systemUptime,
+                interacting: sessionManager.isActive && farmLiveMatchIndexStorage.isPanning)
+            farmLiveMatchIndexStorage.frameProbe.recordFrame(
+                at: ProcessInfo.processInfo.systemUptime,
+                interacting: sessionManager.isActive && !farmLiveMatchIndexStorage.interactionGate.allowsBackgroundWork)
+            #endif
+            // Discovery can compete with symbol placement even after roofs draw.
+            // Wait for a complete frame before starting optional linking work.
+            if !hasRenderedInitialFullFrame, frame.renderMode == .full, !frame.needsRepaint,
+               let sourcesReadyAt = initialFullFrameSourcesReadyAt,
+               frame.timeInterval.begin >= sourcesReadyAt,
+               hasCompletedInitialFarmRender, !featuresService.isLoading {
+                hasRenderedInitialFullFrame = true
+                featuresService.finishInitialMapRender(campaignId: campaignId)
+                MapOpenTrace.event("complete_frame", campaign: campaignId)
+                scheduleManualPinPropertyNormalization()
+                scheduleFarmLiveSuggestions()
+            }
+            #if DEBUG || FARM_OPENING_PROBE
+            if openingTestUsableMilliseconds < 0 { updateOpeningTestRenderedNumberCount(map) }
+            #endif
+        }.store(in: &cancellables)
         map.mapboxMap.onMapIdle.observe { _ in
-            scheduleFarmLiveSuggestions()
+            #if DEBUG || FARM_OPENING_PROBE
+            if let sample = farmLiveMatchIndexStorage.frameProbe.finish() {
+                PerfTrace.event("session_interaction", "render_cadence", fields: [
+                    "frames": sample.frames, "slowFrames": sample.slowFrames,
+                    "max_ms": sample.maximumGapMilliseconds
+                ])
+            }
+            #endif
+            farmLiveMatchIndexStorage.idleResumeTask?.cancel()
+            farmLiveMatchIndexStorage.idleResumeTask = Task { @MainActor in
+                do { try await Task.sleep(for: .seconds(SessionMapInteractionGate.maintenanceQuietInterval)) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                farmLiveMatchIndexStorage.idleResumeTask = nil
+                scheduleFarmLiveSuggestions()
+            }
+            updateOpeningTestRenderedNumberCount(map)
         }.store(in: &cancellables)
 
         map.mapboxMap.onCameraChanged.observe { _ in
@@ -7245,8 +7432,45 @@ struct CampaignMapView: View {
         }.store(in: &cancellables)
     }
 
+    private func updateOpeningTestRenderedNumberCount(_ map: MapView) {
+        #if DEBUG || FARM_OPENING_PROBE
+        guard ProcessInfo.processInfo.environment["WOLFGRID_OPENING_TEST"] == "1", demoMapIsVisible else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - openingTestLastNumberProbeTime >= 0.1 else { return }
+        openingTestLastNumberProbeTime = now
+        let layers = [VectorTileDiamondGeometryProvider.buildingAddressNumberLayerId,
+                      VectorTileDiamondGeometryProvider.addressNumberLayerId,
+                      MapLayerManager.addressNumbersLayerId]
+            .filter { map.mapboxMap.layerExists(withId: $0) }
+        guard !layers.isEmpty else { openingTestRenderedNumberCount = 0; return }
+        map.mapboxMap.queryRenderedFeatures(with: map.bounds, options: RenderedQueryOptions(layerIds: layers, filter: nil)) { result in
+            if case .success(let features) = result {
+                openingTestRenderedNumberCount = features.count
+                let minimumLabels = max(1, Int(ProcessInfo.processInfo.environment["WOLFGRID_OPENING_MIN_NUMBERS"] ?? "1") ?? 1)
+                if features.count >= minimumLabels, !openingTestHasRenderedNumbers {
+                    openingTestHasRenderedNumbers = true
+                    MapOpenTrace.event("number_labels_visible", campaign: campaignId, fields: ["count": features.count])
+                }
+                if features.count >= minimumLabels, openingTestUsableMilliseconds < 0,
+                   hasCompletedInitialFarmRender, !isInitialMapPreparing,
+                   !shouldShowInitialMapLoader, hasRenderedVisibleBuildings,
+                   let elapsed = MapOpenTrace.elapsedMilliseconds(campaign: campaignId) {
+                    openingTestUsableMilliseconds = elapsed
+                    MapOpenTrace.event("usable_with_numbers", campaign: campaignId,
+                        fields: ["count": features.count])
+                }
+            }
+        }
+        #endif
+    }
+
     private func handleCameraChanged(_ map: MapView) {
-        scheduleFarmLiveSuggestions()
+        // Camera callbacks run every animation frame. Discovery resumes from
+        // map-idle/the retry tick, after the camera has settled.
+        farmLiveMatchIndexStorage.interactionGate.recordInteraction()
+        farmLiveMatchIndexStorage.idleResumeTask?.cancel()
+        farmLiveMatchIndexStorage.idleResumeTask = nil
+        layerManager?.refreshTownhomeViewport()
         let pitch = map.mapboxMap.cameraState.pitch
 
 
@@ -7292,11 +7516,16 @@ struct CampaignMapView: View {
             maybeStartDemoSession()
             return
         }
+        if force {
+            featuresService.finishInitialMapRender(campaignId: campaignId)
+        } else {
+            featuresService.prioritizeInitialMapRender(campaignId: campaignId)
+        }
         if !force, activeRouteWorkContext == nil, featuresService.hasUsableCampaignData(campaignId: campaignId),
            currentDiamondManifest?.hasRenderablePMTilesGeometry != true || featuresService.compactFieldIndex(for: campaignId) != nil {
             lastLoadedDataKey = loadKey
             if featuresService.compactFieldIndex(for: campaignId) != nil {
-                Task { await featuresService.fetchAllCampaignFeatures(campaignId: campaignId) }
+                Task { await featuresService.fetchAllCampaignFeatures(campaignId: campaignId, foregroundBudget: isFarmMap ? FieldConnection.uncachedMapBudget : nil) }
             }
             PerfTrace.event("campaign_open", "load_campaign_data.skip", fields: [
                 "campaign": campaignId,
@@ -7330,7 +7559,9 @@ struct CampaignMapView: View {
                     campaignId: campaignId
                 )
             } else {
-                await featuresService.fetchAllCampaignFeatures(campaignId: campaignId, forceRefresh: force)
+                await featuresService.fetchAllCampaignFeatures(
+                    campaignId: campaignId, forceRefresh: force, foregroundBudget: isFarmMap ? FieldConnection.uncachedMapBudget : nil
+                )
             }
             await MainActor.run {
                 guard currentMapLoadKey == loadKey else {
@@ -7356,7 +7587,7 @@ struct CampaignMapView: View {
         campaignId: String,
         loadKey: String
     ) async -> Bool {
-        guard activeRouteWorkContext == nil,
+        guard !isFarmMap, activeRouteWorkContext == nil,
               networkMonitor.isOnline,
               let campaignUUID = UUID(uuidString: campaignId),
               shouldWaitForProvisionReadinessBeforeInitialBundle(campaignUUID: campaignUUID) else {
@@ -7615,7 +7846,9 @@ struct CampaignMapView: View {
                 }
             }
             while !Task.isCancelled, demoMapIsVisible, mapDataUpdatePending {
-                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                if !isMapEditMode {
+                    do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                }
                 mapDataUpdatePending = false
                 await performMapDataUpdate()
             }
@@ -7640,14 +7873,16 @@ struct CampaignMapView: View {
         var phaseStartedAt = sourceUpdateStartedAt
         func recordPhase(_ name: String) {
             let now = Date()
-            PerfTrace.event("campaign_open", "map_update_phase", fields: ["campaign": campaignId, "step": name, "durationMs": Int(now.timeIntervalSince(phaseStartedAt) * 1000)])
+            PerfTrace.event("campaign_open", "map_update_\(name)", fields: ["campaign": campaignId, "durationMs": Int(now.timeIntervalSince(phaseStartedAt) * 1000)])
             phaseStartedAt = now
         }
         let (visibleBuildings, visibleAddresses, visibleParcels) = demoDerivedDataCache.preparation.withSnapshot {
             (visibleBuildingFeatures, visibleAddressFeatures, visibleParcelFeatures)
         }
         recordPhase("visible_geometry")
-        let visibleManualPins = visibleAddresses.filter(isManualPinAddressFeature)
+        let renderedAddresses = renderedAddressFeatures(visibleAddresses, buildings: visibleBuildings, parcels: visibleParcels)
+        let hidesUnlinkedAddresses = renderedAddresses.count != visibleAddresses.count
+        let visibleManualPins = renderedAddresses.filter(isManualPinAddressFeature)
         let canRenderTerritoryScopedGeometry = !shouldHoldCampaignGeometryUntilTerritoryLoads
         let diamondManifestForCurrentRenderer = !isCampaignStandardPinsMode && canRenderTerritoryScopedGeometry
             ? currentDiamondManifest
@@ -7656,6 +7891,43 @@ struct CampaignMapView: View {
         let awaitingFullCampaignSnapshot = activeRouteWorkContext == nil &&
             featuresService.earlyTileCampaignId == campaignId.lowercased() &&
             visibleBuildings.isEmpty && visibleAddresses.allSatisfy(isManualPinAddressFeature) && visibleParcels.isEmpty
+        // Warm the saved street-level tiles while links and edited overlays are prepared.
+        if isFarmMap, compactIndex != nil, !visibleAddresses.isEmpty, let map = mapView {
+            flyToCampaignCenterIfNeeded(map: map)
+        }
+        // Prepare the complete status overlay alongside the tile comparison,
+        // rather than freezing first paint while rebuilding it on the main thread.
+        let overlayLinks = buildingAddressMap
+        let overlayStatuses = addressStatuses
+        let overlayRows = addressStatusRows
+        let overlayUser = AuthManager.shared.user?.id
+        let overlayCovered = Set((workspaceCoverage?.homes ?? []).filter(\.isLocked).map(\.address_id))
+        let overlayContext = manager.townhomePreparationContext(key: preparationGeometryKey, links: overlayLinks)
+        let overlayBounds = manager.townhomeViewportBounds()?.padded(fraction: 0.5)
+        let parcelLinksTask = Task.detached(priority: .userInitiated) {
+            let trace = PerfTrace.begin("campaign_open", "parcel_links_prepare", fields: [
+                "parcels": visibleParcels.count, "addresses": visibleAddresses.count
+            ])
+            let links = SessionMapParcelLinkIndex.make(parcels: visibleParcels, addresses: visibleAddresses)
+            trace.end(fields: ["count": links.count])
+            return links
+        }
+        defer { parcelLinksTask.cancel() }
+        let overlayTask: Task<MapLayerManager.PreparedTownhomeOverlay, Never>? =
+            manager.hasPreparedTownhomeGeometry(key: preparationGeometryKey, links: overlayLinks) ? nil :
+            Task.detached(priority: .userInitiated) {
+                let trace = PerfTrace.begin("campaign_open", "townhome_prepare", fields: [
+                    "buildings": visibleBuildings.count, "addresses": visibleAddresses.count,
+                    "parcels": visibleParcels.count
+                ])
+                let context = overlayContext ?? MapLayerManager.TownhomePreparationContext(buildings: visibleBuildings,
+                    addresses: visibleAddresses, parcels: visibleParcels, links: overlayLinks)
+                let result = context.prepare(bounds: overlayBounds, statuses: overlayStatuses, rows: overlayRows,
+                    currentUserId: overlayUser, covered: overlayCovered)
+                trace.end()
+                return result
+            }
+        defer { overlayTask?.cancel() }
         // Exact geometry comparisons for a large farm must not block gestures.
         let tilePlan: CanonicalTileRenderPlan?
         if let compactIndex, !awaitingFullCampaignSnapshot {
@@ -7666,7 +7938,9 @@ struct CampaignMapView: View {
             } else {
             let editedItems = Set(mapEditStore.state(for: campaignId).features.keys)
             let planTask = Task.detached(priority: .userInitiated) {
-                try? compactIndex.renderPlan(buildings: visibleBuildings, addresses: visibleAddresses, parcels: visibleParcels, editedItems: editedItems)
+                let trace = PerfTrace.begin("campaign_open", "prepare_tile_plan")
+                defer { trace.end() }
+                return try? compactIndex.renderPlan(buildings: visibleBuildings, addresses: renderedAddresses, parcels: visibleParcels, editedItems: editedItems)
             }
             tilePlan = await withTaskCancellationHandler {
                 await planTask.value
@@ -7682,9 +7956,16 @@ struct CampaignMapView: View {
             tilePlan = nil
         }
         recordPhase("tile_plan_background_wait")
-        // Do not submit a territory's source updates while the user's finger
-        // is moving the map. Cancellation still interrupts this wait immediately.
+        let parcelLinks = await parcelLinksTask.value
+        let preparedTownhomeOverlay = await overlayTask?.value
+        recordPhase("townhome_background_wait")
+        // Background refreshes wait for quiet. In the editor, a placement tap
+        // should update the map as soon as its sources are ready.
         var deferredForPan = false
+        while !isMapEditMode && hasCompletedInitialFarmRender && !farmLiveMatchIndexStorage.interactionGate.allowsMaintenance {
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            guard demoMapIsVisible else { return }
+        }
         while let map = mapView,
               map.gestures.panGestureRecognizer.state == .began || map.gestures.panGestureRecognizer.state == .changed {
             deferredForPan = true
@@ -7693,41 +7974,23 @@ struct CampaignMapView: View {
         }
         if deferredForPan { recordPhase("source_wait_for_pan") }
         guard demoMapIsVisible, !Task.isCancelled else { return }
-        guard preparationGeometryKey == stableGeometryCacheKey,
-              preparationStatusKey == statusRefreshKey(),
-              preparationManifest == currentDiamondManifest,
-              layerManager === manager else {
+        if let bounds = preparedTownhomeOverlay?.bounds, let current = manager.townhomeViewportBounds(),
+           !bounds.contains(current) {
             mapDataUpdatePending = true
-            PerfTrace.event("campaign_open", "source_update_superseded")
+            PerfTrace.event("campaign_open", "source_viewport_superseded")
+            return
+        }
+        let geometryChanged = preparationGeometryKey != stableGeometryCacheKey
+        let statusScopeChanged = preparationStatusKey != statusRefreshKey()
+        let manifestChanged = preparationManifest != currentDiamondManifest
+        let styleChanged = layerManager !== manager
+        guard !geometryChanged, !statusScopeChanged, !manifestChanged, !styleChanged else {
+            mapDataUpdatePending = true
+            let reason = geometryChanged ? "geometry" : statusScopeChanged ? "status_scope" : manifestChanged ? "manifest" : "style"
+            PerfTrace.event("campaign_open", "source_update_superseded_\(reason)")
             return
         }
         demoDerivedDataCache.preparation.withSnapshot {
-        var parcelLinks: [String: [String]] = [:]
-        for parcel in visibleParcels {
-            let ids = [parcel.properties.parcelId, parcel.properties.externalId, parcel.id, parcel.properties.id]
-                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-            for addressId in linkedAddressIds(forParcel: parcel) {
-                parcelLinks[addressId.uuidString.lowercased(), default: []].append(contentsOf: ids)
-            }
-        }
-        // Newly linked homes carry parcel IDs before the parcel tiles are refreshed.
-        // Include building-linked addresses as well as standalone manual pins.
-        var parcelAliases: [String: Set<String>] = [:]
-        for parcel in visibleParcels {
-            let aliases = Set([parcel.properties.parcelId, parcel.properties.externalId, parcel.id, parcel.properties.id]
-                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty })
-            for alias in aliases { parcelAliases[alias, default: []].formUnion(aliases) }
-        }
-        for address in visibleAddresses where address.properties.hasParcelLink == true {
-            guard let id = address.properties.id ?? address.id else { continue }
-            let ids = [address.properties.parcelId, address.properties.campaignParcelId]
-                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-            let aliases = Set(ids).union(ids.flatMap { parcelAliases[$0] ?? [] })
-            parcelLinks[id.lowercased(), default: []].append(contentsOf: aliases.sorted())
-        }
         manager.updateParcelAddressLinks(parcelLinks)
         recordPhase("parcel_link_index")
         let trace = PerfTrace.begin("campaign_open", "update_map_data", fields: [
@@ -7756,7 +8019,9 @@ struct CampaignMapView: View {
             // Hide source geometry while a saved correction is being restored;
             // otherwise a removed building can flash back on a warm reopen.
             let restoringEdits = mapEditStore.hasEdits(campaignId) && awaitingFullCampaignSnapshot
-            manager.updateCanonicalTileScope(buildings: restoringEdits ? [] : nil, addresses: restoringEdits ? [] : nil, parcels: restoringEdits ? [] : nil)
+            manager.updateCanonicalTileScope(buildings: restoringEdits ? [] : nil,
+                addresses: restoringEdits || awaitingFullCampaignSnapshot || hidesUnlinkedAddresses ? [] : nil,
+                parcels: restoringEdits ? [] : nil)
         }
         recordPhase("tile_scope")
         hasCanonicalBuildingEdits = tilePlan?.buildingEdits.isEmpty == false
@@ -7801,7 +8066,7 @@ struct CampaignMapView: View {
             currentDisplayModeHint != "addresses" &&
             debugRenderer == "geojson_buildings" &&
             !visibleBuildings.isEmpty
-        let addressFeaturesForDisplay = usesStandardPinsRenderer ? [] : visibleAddresses
+        let addressFeaturesForDisplay = usesStandardPinsRenderer ? [] : renderedAddresses
         manager.updateBuildings(buildingsDataForCurrentDisplayMode(features: tilePlan?.buildingEdits ?? visibleBuildings))
         if shouldPrioritizeBuildingFirstPaint {
             if let parcelsData = visibleParcelsGeoJSONData(features: visibleParcels) {
@@ -7821,14 +8086,23 @@ struct CampaignMapView: View {
             return
         }
         recordPhase("building_source")
-        refreshTownhomeStatusOverlay()
+        manager.updateTownhomeStatusOverlay(buildings: visibleBuildings, addresses: visibleAddresses,
+            orderedAddressIdsByBuilding: overlayLinks, addressStatuses: overlayStatuses, addressStatusRows: overlayRows,
+            currentUserId: overlayUser, workspaceCoveredAddressIds: overlayCovered, parcels: visibleParcels,
+            geometryCacheKey: preparationGeometryKey, prepared: preparedTownhomeOverlay)
+        if preparedTownhomeOverlay != nil {
+            _ = manager.updateCachedTownhomeStatuses(addressStatuses: addressStatuses, addressStatusRows: addressStatusRows,
+                currentUserId: AuthManager.shared.user?.id,
+                workspaceCoveredAddressIds: Set((workspaceCoverage?.homes ?? []).filter(\.isLocked).map(\.address_id)))
+        }
         recordPhase("townhome_overlay")
         // Canonical tiles already include address labels. Rebuilding labels for
         // every home on the main thread defeats tiled rendering on large farms.
         // Only local edits need the supplemental GeoJSON label source.
         let canonicalTileLabels = diamondManifestForCurrentRenderer?.hasRenderablePMTilesAddresses == true &&
             (compactIndex != nil || featuresService.earlyTileCampaignId == campaignId.lowercased())
-        let labelBuildings = canonicalTileLabels ? (tilePlan?.addressLabelBuildings {
+        let fallbackTileOverlay = hidesUnlinkedAddresses ? renderedAddresses : visibleManualPins
+        let labelBuildings = canonicalTileLabels && tilePlan != nil ? (tilePlan?.addressLabelBuildings {
             try? compactIndex?.exactBuildingFeature(id: $0)
         } ?? []) : visibleBuildings
         // Only the small label overlay needs live links. The canonical roof can
@@ -7839,7 +8113,7 @@ struct CampaignMapView: View {
             }, uniquingKeysWith: { first, _ in first }
         ) : buildingAddressMap
         manager.updateAddressNumberLabels(
-            addresses: isCampaignStandardPinsMode ? [] : (canonicalTileLabels ? (tilePlan?.addressEdits ?? visibleManualPins) : visibleAddresses),
+            addresses: isCampaignStandardPinsMode ? [] : (canonicalTileLabels ? (tilePlan?.addressEdits ?? fallbackTileOverlay) : renderedAddresses),
             buildings: isCampaignStandardPinsMode ? [] : labelBuildings,
             orderedAddressIdsByBuilding: isCampaignStandardPinsMode ? [:] : labelLinks
         )
@@ -7848,8 +8122,8 @@ struct CampaignMapView: View {
         let hasDiamondAddresses = diamondManifestForCurrentRenderer?.hasRenderablePMTilesAddresses == true
         let loadedAddressFeatures = featuresService.addresses(for: campaignId)?.features
         let hasResolvedAddressLayer = loadedAddressFeatures != nil
-        let hasSourceAddressFeatures = loadedAddressFeatures?.isEmpty == false
-        let overlayAddresses = tilePlan?.addressEdits ?? visibleManualPins
+        let hasSourceAddressFeatures = featuresService.hasRawAddressPins(for: campaignId)
+        let overlayAddresses = tilePlan?.addressEdits ?? fallbackTileOverlay
         if hasDiamondAddresses, !usesStandardPinsRenderer,
            let manualPinData = addressDataForLayerCache(features: overlayAddresses) {
             // Keep manual pins and their roof offsets refreshed even when the
@@ -7913,6 +8187,7 @@ struct CampaignMapView: View {
         if !Task.isCancelled, !featuresService.isLoading,
            featuresService.hasLoadedCampaignData(campaignId: campaignId) {
             if !hasCompletedInitialFarmRender {
+                initialFullFrameSourcesReadyAt = Date()
                 MapOpenTrace.event("map_sources_ready", campaign: campaignId)
             }
             hasCompletedInitialFarmRender = true
@@ -8502,7 +8777,7 @@ struct CampaignMapView: View {
          String(featuresService.buildingsRevision),
          String(featuresService.addressesRevision),
          String(featuresService.parcelsRevision),
-         String(mapEditStore.generation)].joined(separator: "|")
+         String(mapEditStore.geometryGeneration)].joined(separator: "|")
     }
 
     private func logRouteScopeSummary() {
@@ -8739,6 +9014,7 @@ struct CampaignMapView: View {
                     measure("status_manual_pins") { refreshManualPinParcelBuildingStates() }
                 }
                 coverageStatusesLoaded = true
+                savedProgressLoadFailed = false
                 trace.end(status: "complete")
                 return true
             }
@@ -8753,6 +9029,7 @@ struct CampaignMapView: View {
                 updateFilters()
                 applySessionVisitOverlayStatesIfNeeded()
             }
+            savedProgressLoadFailed = true
             print("⚠️ [session_start.load_visit_statuses] failed error=\(error)")
             return false
         }
@@ -9082,19 +9359,28 @@ struct CampaignMapView: View {
         }
     }
 
-    private func handleLocationCardStatusUpdated(addressId: UUID, status: AddressStatus, gersId: String) {
+    private func handleLocationCardStatusUpdated(
+        addressId: UUID, status: AddressStatus, gersId: String, restoredSessionOutcome: AddressStatus? = nil
+    ) {
         demoDerivedDataCache.preparation.withSnapshot {
-            handleLocationCardStatusUpdatedInSnapshot(addressId: addressId, status: status, gersId: gersId)
+            handleLocationCardStatusUpdatedInSnapshot(
+                addressId: addressId, status: status, gersId: gersId, restoredSessionOutcome: restoredSessionOutcome
+            )
         }
     }
 
-    private func handleLocationCardStatusUpdatedInSnapshot(addressId: UUID, status: AddressStatus, gersId: String) {
-        sessionManager.reconcileVisitedAddressMetric(addressId: addressId, status: status)
-        if status.countsAsSessionConversation {
-            SessionManager.shared.recordConversation(addressId: addressId)
+    private func handleLocationCardStatusUpdatedInSnapshot(
+        addressId: UUID, status: AddressStatus, gersId: String, restoredSessionOutcome: AddressStatus?
+    ) {
+        let sessionOutcome = restoredSessionOutcome ?? status
+        sessionManager.reconcileVisitedAddressMetric(
+            addressId: addressId, status: sessionOutcome, restoringOutcome: restoredSessionOutcome != nil
+        )
+        if sessionOutcome.countsAsSessionConversation {
+            sessionManager.recordConversation(addressId: addressId)
         }
-        if status.countsAsSessionAppointment {
-            SessionManager.shared.recordAppointment(addressId: addressId)
+        if sessionOutcome.countsAsSessionAppointment {
+            sessionManager.recordAppointment(addressId: addressId)
         }
         // Status mutations are address-scoped. Do not fan a unit's status out
         // through the other addresses attached to the same townhome footprint.
@@ -9112,10 +9398,12 @@ struct CampaignMapView: View {
         registerPreSessionHomeStateChange(addressId: addressId, status: status)
         if let targetId = sessionTargetIdForAddress(addressId: addressId) {
             Task {
-                if status == .none || status == .untouched {
-                    try? await sessionManager.undoCompletion(targetId)
-                } else {
+                if sessionOutcome.countsAsSessionDoor {
                     await sessionManager.markCompletionLocallyAfterPersistedOutcome(targetId)
+                } else if restoredSessionOutcome != nil {
+                    await sessionManager.markUndoLocallyAfterPersistedOutcome(targetId)
+                } else {
+                    try? await sessionManager.undoCompletion(targetId)
                 }
             }
         }
@@ -9183,7 +9471,7 @@ struct CampaignMapView: View {
             // Preserve the visible-feature fallback even when duplicate source IDs
             // hide a richer visible feature; do not scan the whole campaign per home.
             let visibleIndex: SessionMapFeatureIndex<BuildingFeature> =
-                demoDerivedDataCache.preparation.value(for: "visibleBuildingAliasIndex") {
+                selectionGeometryValue("visibleBuildingAliasIndex") {
                     SessionMapFeatureIndex(visibleBuildingFeatures, identifiers: identifiersForBuildingFeature)
                 }
             return deduplicatedAddressIds(visibleIndex.matching(Set(requestedIdentifiers))
@@ -9327,7 +9615,8 @@ struct CampaignMapView: View {
     }
 
     private func refreshSessionTargetMappings(for targets: [ResolvedCampaignTarget]) {
-        guard demoMapIsVisible, let sessionId = sessionManager.sessionId else { return }
+        guard demoMapIsVisible, let sessionId = sessionManager.sessionId,
+              sessionManager.campaignId == UUID(uuidString: campaignId) else { return }
         var hasher = Hasher()
         hasher.combine(sessionId)
         hasher.combine(sessionManager.sessionMode.rawValue)
@@ -9336,7 +9625,7 @@ struct CampaignMapView: View {
         hasher.combine(featuresService.buildingsRevision)
         hasher.combine(featuresService.addressesRevision)
         hasher.combine(featuresService.parcelsRevision)
-        hasher.combine(mapEditStore.generation)
+        hasher.combine(mapEditStore.geometryGeneration)
         hasher.combine(featuresService.compactFieldIndex(for: campaignId)?.campaign.assetSignature)
         for target in targets {
             hasher.combine(target.id)
@@ -9350,33 +9639,84 @@ struct CampaignMapView: View {
             hasher.combine(buildingAddressMap[key])
         }
         let signature = hasher.finalize()
+        farmLiveMatchIndexStorage.sessionMappingTask?.cancel()
         guard preparedSessionMappingSignature != signature else {
             PerfTrace.event("session_start", "prepare_target_mappings_reused", fields: ["targets": targets.count])
             return
         }
-        let trace = PerfTrace.begin("session_start", "prepare_target_mappings", fields: ["targets": targets.count])
-        defer { trace.end(status: "done") }
-        demoDerivedDataCache.preparation.withSnapshot {
-            let mappings = sessionTargetMappings(for: targets)
+        farmLiveMatchIndexStorage.sessionMappingGeneration &+= 1
+        let generation = farmLiveMatchIndexStorage.sessionMappingGeneration
+        let geometryKey = stableGeometryCacheKey
+        let mode = sessionManager.sessionMode
+        let links = buildingAddressMap
+        farmLiveMatchIndexStorage.sessionMappingTask = Task { @MainActor in
+            let trace = PerfTrace.begin("session_start", "prepare_target_mappings", fields: ["targets": targets.count])
+            guard let mappings = await sessionTargetMappings(for: targets),
+                  !Task.isCancelled, demoMapIsVisible,
+                  sessionManager.sessionId == sessionId,
+                  sessionManager.sessionMode == mode,
+                  stableGeometryCacheKey == geometryKey, buildingAddressMap == links,
+                  farmLiveMatchIndexStorage.sessionMappingGeneration == generation else {
+                trace.end(status: "cancelled")
+                if !Task.isCancelled, demoMapIsVisible, sessionManager.sessionId == sessionId {
+                    // A tap can refresh runtime links while this worker yields.
+                    // Retry from current geometry instead of dropping GPS mappings.
+                    if sessionManager.sessionMode == .doorKnocking {
+                        rehydrateSessionVisitInferenceIfNeeded()
+                    } else {
+                        refreshParcelAutoCompleteTargetsForCurrentSession()
+                    }
+                }
+                return
+            }
+            let parcels = demoDerivedDataCache.preparation.withSnapshot { visibleParcelFeatures }
+            let index = featuresService.compactFieldIndex(for: campaignId)
+            let parcelTask = Task.detached(priority: .userInitiated) {
+                SessionMapParcelLinkIndex.autoCompleteTargets(parcels: parcels, index: index, targets: targets,
+                    addressIdsByTargetId: mappings.addressIdsByTargetId,
+                    buildingIdsByTargetId: mappings.buildingIdsByTargetId)
+            }
+            let parcelTargets = await withTaskCancellationHandler { await parcelTask.value } onCancel: { parcelTask.cancel() }
+            // Give input and rendering a turn between independent installs.
+            try? await Task.sleep(for: .milliseconds(1))
+            guard !Task.isCancelled, demoMapIsVisible, sessionManager.sessionId == sessionId,
+                  sessionManager.sessionMode == mode,
+                  stableGeometryCacheKey == geometryKey, buildingAddressMap == links else {
+                trace.end(status: "cancelled")
+                if !Task.isCancelled, demoMapIsVisible, sessionManager.sessionId == sessionId {
+                    // A tap can refresh runtime links while this worker yields.
+                    // Retry from current geometry instead of dropping GPS mappings.
+                    if sessionManager.sessionMode == .doorKnocking {
+                        rehydrateSessionVisitInferenceIfNeeded()
+                    } else {
+                        refreshParcelAutoCompleteTargetsForCurrentSession()
+                    }
+                }
+                return
+            }
             sessionManager.configureSessionTargetMappings(
                 addressIdsByTargetId: mappings.addressIdsByTargetId,
                 buildingIdsByTargetId: mappings.buildingIdsByTargetId
             )
-            configureParcelAutoCompleteTargets(
-                targets: targets,
-                addressIdsByTargetId: mappings.addressIdsByTargetId,
-                buildingIdsByTargetId: mappings.buildingIdsByTargetId
-            )
-            applySessionVisitOverlayStatesIfNeeded()
+            sessionManager.configureAutoCompleteCoordinates(targets.reduce(into: [:]) { $0[$1.id] = $1.coordinate })
+            switch mode {
+            case .doorKnocking:
+                sessionManager.configureParcelAutoCompleteTargets(parcelTargets)
+                flyerModeManager.configureParcelAutoCompleteTargets([])
+            case .flyer:
+                sessionManager.configureParcelAutoCompleteTargets([])
+                flyerModeManager.configureParcelAutoCompleteTargets(parcelTargets)
+            }
+            demoDerivedDataCache.preparation.withSnapshot { applySessionVisitOverlayStatesIfNeeded() }
+            preparedSessionMappingSignature = signature
+            trace.end(status: "done")
         }
-        preparedSessionMappingSignature = signature
     }
 
-    private func sessionTargetMappings(for targets: [ResolvedCampaignTarget]) -> (
+    private func sessionTargetMappings(for targets: [ResolvedCampaignTarget]) async -> (
         addressIdsByTargetId: [String: [UUID]],
         buildingIdsByTargetId: [String: String]
-    ) {
-        return demoDerivedDataCache.preparation.withSnapshot {
+    )? {
             var addressMap: [String: [UUID]] = [:]
             var buildingMap: [String: String] = [:]
             var aliasesByBuilding: [String: [String]] = [:]
@@ -9388,7 +9728,15 @@ struct CampaignMapView: View {
                 return ids
             }
 
-            for target in targets {
+            // Preserve target order and first-alias precedence across batches.
+            // A snapshot cache must never survive an await: edits can arrive
+            // while the map handles the next gesture.
+            var longestBatch: TimeInterval = 0
+            for offset in stride(from: 0, to: targets.count, by: 128) {
+                guard !Task.isCancelled else { return nil }
+                let started = ProcessInfo.processInfo.systemUptime
+                demoDerivedDataCache.preparation.withSnapshot {
+                for target in targets[offset..<min(offset + 128, targets.count)] {
                 let addressIds: [UUID]
                 if let addressId = target.addressId.flatMap(UUID.init(uuidString:)) {
                     addressIds = [addressId]
@@ -9428,8 +9776,12 @@ struct CampaignMapView: View {
                 }
             }
 
+                }
+                longestBatch = max(longestBatch, ProcessInfo.processInfo.systemUptime - started)
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            PerfTrace.event("session_start", "mapping_longest_batch", fields: ["durationMs": Int(longestBatch * 1000)])
             return (addressMap, buildingMap)
-        }
     }
 
     private func refreshParcelAutoCompleteTargetsForCurrentSession() {
@@ -9443,94 +9795,13 @@ struct CampaignMapView: View {
                 clearParcelAutoCompleteTargets()
                 return
             }
-            let mappings = sessionTargetMappings(for: targets)
-            configureParcelAutoCompleteTargets(
-                targets: targets,
-                addressIdsByTargetId: mappings.addressIdsByTargetId,
-                buildingIdsByTargetId: mappings.buildingIdsByTargetId
-            )
-        }
-    }
-
-    private func configureParcelAutoCompleteTargets(
-        targets: [ResolvedCampaignTarget],
-        addressIdsByTargetId: [String: [UUID]],
-        buildingIdsByTargetId: [String: String]
-    ) {
-        guard sessionManager.sessionId != nil else {
-            clearParcelAutoCompleteTargets()
-            return
-        }
-
-        guard let mapCampaignID = UUID(uuidString: campaignId), sessionManager.campaignId == mapCampaignID else { return }
-        let coordinates = targets.reduce(into: [String: CLLocationCoordinate2D]()) { result, target in
-            result[target.id] = target.coordinate
-        }
-        sessionManager.configureAutoCompleteCoordinates(coordinates)
-
-        switch sessionManager.sessionMode {
-        case .doorKnocking:
-            let parcelTargets = linkedParcelTargets(
-                targets: targets,
-                addressIdsByTargetId: addressIdsByTargetId,
-                buildingIdsByTargetId: buildingIdsByTargetId
-            )
-            sessionManager.configureParcelAutoCompleteTargets(parcelTargets)
-            flyerModeManager.configureParcelAutoCompleteTargets([])
-        case .flyer:
-            let parcelTargets = linkedParcelTargets(
-                targets: targets,
-                addressIdsByTargetId: addressIdsByTargetId,
-                buildingIdsByTargetId: buildingIdsByTargetId
-            )
-            sessionManager.configureParcelAutoCompleteTargets([])
-            flyerModeManager.configureParcelAutoCompleteTargets(parcelTargets)
+            refreshSessionTargetMappings(for: targets)
         }
     }
 
     private func clearParcelAutoCompleteTargets() {
         sessionManager.configureParcelAutoCompleteTargets([])
         flyerModeManager.configureParcelAutoCompleteTargets([])
-    }
-
-    private func linkedParcelTargets(
-        targets: [ResolvedCampaignTarget],
-        addressIdsByTargetId: [String: [UUID]],
-        buildingIdsByTargetId: [String: String]
-    ) -> [SessionParcelAutoCompleteTarget] {
-        var targetIdsByAddressId: [UUID: Set<String>] = [:]
-        for target in targets {
-            let targetAddressIds = deduplicatedAddressIds(addressIdsByTargetId[target.id] ?? [])
-            guard !targetAddressIds.isEmpty else { continue }
-            for addressId in targetAddressIds {
-                targetIdsByAddressId[addressId, default: []].insert(target.id)
-            }
-        }
-
-        return visibleParcelFeatures.compactMap { parcel -> SessionParcelAutoCompleteTarget? in
-            let parcelAddressIds = linkedAddressIds(forParcel: parcel)
-            guard !parcelAddressIds.isEmpty else { return nil }
-
-            let matchedTargetIds = Set(parcelAddressIds.flatMap { addressId in
-                targetIdsByAddressId[addressId] ?? []
-            })
-            guard matchedTargetIds.count == 1, let targetId = matchedTargetIds.first else {
-                return nil
-            }
-
-            let targetAddressIds = deduplicatedAddressIds(addressIdsByTargetId[targetId] ?? [])
-            guard !targetAddressIds.isEmpty else { return nil }
-
-            // Effective field geometry includes parcel corrections; the binary
-            // package is only a fallback when a field shape is unavailable.
-            let rings = CanonicalParcelFieldGeometry.rings(for: parcel, index: featuresService.compactFieldIndex(for: campaignId))
-            return SessionParcelAutoCompleteTarget(
-                targetId: targetId,
-                buildingId: buildingIdsByTargetId[targetId],
-                addressIds: targetAddressIds,
-                rings: rings
-            )
-        }
     }
 
     private func linkedAddressIds(forParcel parcel: ParcelFeature) -> [UUID] {
@@ -9623,7 +9894,7 @@ struct CampaignMapView: View {
             baseStatus = "not_visited"
         }
 
-        if sessionManager.confirmedVisitedBuildingIds.contains(key), baseStatus == "not_visited" {
+        if addressIds.count <= 1, sessionManager.confirmedVisitedBuildingIds.contains(key), baseStatus == "not_visited" {
             return confirmedGPSCompletionStatus.mapLayerStatus
         }
         if sessionManager.sessionMode == .flyer {
@@ -10331,10 +10602,6 @@ struct CampaignMapView: View {
         let statuses = addressGroups.compactMap(preferredDisplayStatus)
         guard !statuses.isEmpty else { return "not_visited" }
 
-        if statuses.contains(.doNotKnock) {
-            return "do_not_knock"
-        }
-
         if addressGroups.count > 1 {
             guard statuses.count == addressGroups.count else { return "not_visited" }
             guard statuses.allSatisfy({ $0 != .none && $0 != .untouched }) else {
@@ -10346,6 +10613,8 @@ struct CampaignMapView: View {
             }
             return buildingFeatureStateStatus(for: firstStatus)
         }
+
+        if statuses.contains(.doNotKnock) { return "do_not_knock" }
 
         if statuses.contains(.appointment) {
             return "appointment"
@@ -10743,30 +11012,6 @@ struct CampaignMapView: View {
         return (atan2(y, x) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
     }
 
-    /// Keep the session path source empty so the live session map stays clean while canvassing.
-    private func updateSessionPathOnMap() {
-        guard let map = mapView?.mapboxMap else { return }
-        guard map.sourceExists(withId: CampaignSessionMapLayerIds.lineSource) else { return }
-        let mapCampaignId = UUID(uuidString: campaignId)
-        let isCurrentCampaignSession =
-            sessionManager.sessionId != nil &&
-            mapCampaignId != nil &&
-            sessionManager.campaignId == mapCampaignId
-
-        guard isCurrentCampaignSession else {
-            map.updateGeoJSONSource(
-                withId: CampaignSessionMapLayerIds.lineSource,
-                geoJSON: .featureCollection(FeatureCollection(features: []))
-            )
-            return
-        }
-
-        map.updateGeoJSONSource(
-            withId: CampaignSessionMapLayerIds.lineSource,
-            geoJSON: .featureCollection(FeatureCollection(features: []))
-        )
-    }
-
     /// Remove building/structure layers from the base map style so only WolfGrid campaign geometry is shown.
     private static func removeStyleBuildingLayers(map: MapView) {
         guard let mapboxMap = map.mapboxMap else { return }
@@ -10785,11 +11030,16 @@ struct CampaignMapView: View {
         guard let camera = campaignOverviewCameraOptions(for: map) else { return }
         hasFlownToCampaign = true
         lastCampaignOverviewCameraSignature = signature
-        map.camera.fly(to: camera, duration: 0.8)
+        if !hasRenderedVisibleBuildings {
+            map.camera.cancelAnimations()
+            map.mapboxMap.setCamera(to: camera)
+        } else {
+            map.camera.fly(to: camera, duration: 0.8)
+        }
     }
 
     private func campaignOverviewCameraOptions(for map: MapView) -> CameraOptions? {
-        guard let fallbackCenter = currentMapCenterCoordinate() else { return nil }
+        guard let fallbackCenter = isFarmMap ? farmOpeningCenterCoordinate() : currentMapCenterCoordinate() else { return nil }
         let overviewPadding = campaignOverviewCoordinatesPadding(for: map)
         let fallback = CameraOptions(
             center: fallbackCenter,
@@ -10799,6 +11049,13 @@ struct CampaignMapView: View {
             pitch: campaignMapDefaultPitch
         )
 
+        // A farm opens for street-level work. Fitting the entire territory can
+        // land below the shared house-number minimum and hide every saved label.
+        if isFarmMap {
+            var streetCamera = fallback
+            streetCamera.zoom = PropertyAddressLabelPolicy.minimumZoom + 0.05
+            return streetCamera
+        }
         let coverageCoordinates = campaignOverviewCoverageCoordinates()
         guard coverageCoordinates.count >= 2 else {
             return currentMapCenterCoordinate() == nil ? nil : fallback
@@ -11065,6 +11322,31 @@ struct CampaignMapView: View {
         return averageCoordinate(cachedCampaignOverviewCoordinates)
     }
 
+    private func farmOpeningCenterCoordinate() -> CLLocationCoordinate2D? {
+        // Cached and remote building arrays have different orders. Their first
+        // polygon can be an isolated shed miles from the homes in this farm.
+        // Anchor street-level opening to the farm and its saved address coverage.
+        let anchor = initialCenter.flatMap { CLLocationCoordinate2DIsValid($0) ? $0 : nil }
+            ?? campaignBoundaryCenter
+            ?? averageCoordinate(cachedCampaignOverviewCoordinates)
+        guard let anchor else { return currentMapCenterCoordinate() }
+        let longitudeScale = cos(anchor.latitude * .pi / 180)
+        var nearest: CLLocationCoordinate2D?
+        var nearestDistance = Double.infinity
+        for address in visibleAddressFeatures {
+            guard let point = address.geometry.asPoint,
+                  let candidate = Self.coordinate(from: point) else { continue }
+            let latitudeDelta = candidate.latitude - anchor.latitude
+            let longitudeDelta = (candidate.longitude - anchor.longitude) * longitudeScale
+            let distance = latitudeDelta * latitudeDelta + longitudeDelta * longitudeDelta
+            if distance < nearestDistance {
+                nearestDistance = distance
+                nearest = candidate
+            }
+        }
+        return nearest ?? anchor
+    }
+
     private func averageCoordinate(_ coordinates: [CLLocationCoordinate2D]) -> CLLocationCoordinate2D? {
         guard !coordinates.isEmpty else { return nil }
 
@@ -11237,6 +11519,59 @@ struct CampaignMapView: View {
             mapEditStore.preview(campaignId, changes: proposal.changes)
             pendingEditorProposal = .init(proposal: proposal)
         }
+    }
+
+    private func savedAddressForManualPlacement(_ input: ManualAddressCreateInput) throws -> AddressFeature? {
+        let edits = mapEditStore.storedState(for: campaignId)
+        let addresses = featuresService.addresses(for: campaignId)?.features ?? visibleAddressFeatures
+        var matches: [UUID: AddressFeature] = [:]
+        for feature in addresses {
+            let p = feature.properties
+            guard edits.features[CampaignMapEdits.addressItem(feature).id]?.hidden != true,
+                  UnlinkedHomeAddressResolver.addressesMatch(
+                      reverseHouseNumber: input.houseNumber, reverseStreetName: input.streetName,
+                      reversePostalCode: input.postalCode, reverseFormatted: input.formatted,
+                      candidateHouseNumber: p.houseNumber, candidateStreetName: p.streetName,
+                      candidatePostalCode: p.postalCode, candidateFormatted: p.formatted, candidateUnit: p.unit
+                  ),
+                  let id = (p.id ?? feature.id).flatMap(UUID.init(uuidString:)) else { continue }
+            matches[id] = feature
+        }
+        guard matches.count <= 1 else {
+            throw ManualAddressPlacementError.ambiguousAddress
+        }
+        return matches.values.first
+    }
+
+    private func moveSavedAddressForManualPlacement(
+        _ feature: AddressFeature, draft: PendingManualAddressDraft
+    ) throws -> MapLayerManager.AddressTapResult {
+        guard canPersistManualLinkWrites else { throw ManualAddressPlacementError.mapLoading }
+        let state = mapEditStore.storedState(for: campaignId)
+        let item = CampaignMapEdits.addressItem(feature)
+        guard state.features[item.id]?.hidden != true else { throw CampaignMapEditError.invalidSelection }
+        // The map tap selected the destination. Autocomplete only identifies
+        // which record to move; its coordinate may be the original street pin.
+        let metadata = draft.parcelId == nil && draft.campaignParcelId == nil
+            ? parcelMetadata(containing: draft.coordinate) : nil
+        let parcelId = draft.parcelId ?? draft.campaignParcelId ?? metadata?.parcelId ?? metadata?.campaignParcelId
+        if draft.isLiveFarmPlacement, parcelId == nil, let building = draft.linkedBuildingId,
+           let id = UUID(uuidString: item.featureID),
+           try checkSingleRoofAddress(id, identifiers: [building]),
+           let address = visibleAddressTapResult(addressId: id) {
+            return address
+        }
+        let change = CampaignMapEditPlanner.addressPlacement(
+            addressId: item.featureID, coordinate: draft.coordinate, buildingId: draft.linkedBuildingId,
+            parcelId: parcelId, state: state, sourceRevision: currentDiamondManifest?.geometryEtag
+        )
+        let snapshot = CampaignMapEdits.snapshot(buildings: [], addresses: [feature], parcels: [],
+                                                state: state.applying([change]))
+        guard let moved = snapshot.addresses.first, let address = addressTapResult(from: moved) else {
+            throw CampaignMapEditError.invalidSelection
+        }
+        try mapEditStore.commit(campaignId, title: "Move address", changes: [change])
+        return address
     }
 
     private func saveAddressBuildingPlacement(_ addressId: UUID, buildingId: String,
@@ -11458,6 +11793,7 @@ struct CampaignMapView: View {
     }
 
     private func handleTap(at point: CGPoint) {
+        farmLiveMatchIndexStorage.interactionGate.recordInteraction()
         guard pendingAddressLink == nil else { return }
         farmLiveSelection = nil
         if isMapEditMode, activeMapEditTool != .addHouse {
@@ -11526,7 +11862,9 @@ struct CampaignMapView: View {
                     addressQueryTrace.end(status: "hit", fields: [
                         "address": address.addressId.uuidString
                     ])
-                    presentAddressSelection(enrichedAddressTapResult(address))
+                    demoDerivedDataCache.preparation.withSnapshot {
+                        presentAddressSelection(enrichedAddressTapResult(address))
+                    }
                     tapTrace.end(status: "address_hit")
                     return
                 }
@@ -11590,7 +11928,9 @@ struct CampaignMapView: View {
                     addressQueryTrace.end(status: "hit", fields: [
                         "address": address.addressId.uuidString
                     ])
-                    presentAddressSelection(enrichedAddressTapResult(address))
+                    demoDerivedDataCache.preparation.withSnapshot {
+                        presentAddressSelection(enrichedAddressTapResult(address))
+                    }
                     tapTrace.end(status: "address_hit")
                     return
                 }
@@ -11651,6 +11991,16 @@ struct CampaignMapView: View {
     }
 
     private func scheduleFarmLiveSuggestions(immediate: Bool = false) {
+        guard demoMapIsVisible, farmLiveMatchIndexStorage.interactionGate.allowsMaintenance else { return }
+        // Existing homes draw first; discovery and automatic normalization must
+        // not rebuild the farm while its initial source update is still running.
+        guard hasCompletedInitialFarmRender, !isInitialMapPreparing, hasRenderedVisibleBuildings else { return }
+        // A missing optional basemap resource must not block suggestions forever.
+        guard hasRenderedInitialFullFrame || Date().timeIntervalSince(initialFullFrameWaitStartedAt) >= 8 else { return }
+        if !networkMonitor.isOnline, !farmLiveSuggestions.hasSessionResults {
+            farmLiveSuggestions.showStatus("Connect to find address suggestions")
+            return
+        }
         scheduleManualPinPropertyNormalization()
         guard let map = mapView else { return }
         guard map.mapboxMap.cameraState.zoom >= FarmLiveAddressSuggestions.minimumZoom,
@@ -11679,7 +12029,7 @@ struct CampaignMapView: View {
             }
             // Coalesce responses arriving together into one durable edit and overlay update.
             do { try await Task.sleep(for: .milliseconds(immediate ? 50 : 100)) } catch { return }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, farmLiveMatchIndexStorage.interactionGate.allowsMaintenance else { return }
             // Completed matches already have validated geometry. Save them before
             // preparing a new viewport, which can be much larger than this batch.
             if farmLiveGeometryKey == farmLiveSourceRevision, !farmLiveTargets.isEmpty {
@@ -11742,7 +12092,8 @@ struct CampaignMapView: View {
                 farmLiveGeometryKey = revision
                 farmLivePreparedBounds = bounds
             }
-            guard map.gestures.panGestureRecognizer.state != .began,
+            guard farmLiveMatchIndexStorage.interactionGate.allowsMaintenance,
+                  map.gestures.panGestureRecognizer.state != .began,
                   map.gestures.panGestureRecognizer.state != .changed else { return }
             // The camera may have changed while background preparation was running.
             let currentCorners = [CGPoint(x: map.bounds.minX, y: map.bounds.minY),
@@ -11774,10 +12125,14 @@ struct CampaignMapView: View {
         let coalescing = index.existingLinkCandidates.filter { target, _ in
             map.bounds.contains(map.mapboxMap.point(for: target.coordinate)) && !isReservedFarmLiveTarget(target)
         }
-        let candidates = (farmLiveSuggestions.completedCandidates(for: targets) ?? []) + coalescing
+        let existingTargetIDs = Set(coalescing.map { $0.0.id })
+        let temporary = farmLiveSuggestions.completedBuildingCandidates(for: targets).filter { target, _ in
+            !existingTargetIDs.contains(target.id) && !isReservedFarmLiveTarget(target) &&
+                map.bounds.contains(map.mapboxMap.point(for: target.coordinate))
+        }
+        let candidates = coalescing + temporary
         guard !candidates.isEmpty else { return }
-        let reservedIDs = Set((targets + coalescing.map(\.0)).filter(isReservedFarmLiveTarget).map(\.id))
-        let readyIDs = farmLiveSuggestions.readyTargetIDs(for: targets).union(coalescing.map { $0.0.id }).subtracting(reservedIDs)
+        let readyIDs = Set(candidates.map { $0.0.id })
         let workKey = FarmLiveMatchWork.key(sourceRevision: revision,
             completionRevision: farmLiveSuggestions.completionRevision,
             candidateIDs: candidates.map { $0.0.id }, readyIDs: readyIDs)
@@ -11825,6 +12180,7 @@ struct CampaignMapView: View {
         }
         scanStatus = "stale_result"
         guard !Task.isCancelled, demoMapIsVisible, mapView === map,
+              farmLiveMatchIndexStorage.interactionGate.allowsMaintenance,
               farmLiveGeometryKey == geometryRevision, mapEditStore.geometryGeneration == editGeneration,
               farmLiveSourceRevision == geometryRevision,
               map.gestures.panGestureRecognizer.state != .began,
@@ -11857,6 +12213,7 @@ struct CampaignMapView: View {
                   editGeneration == mapEditStore.geometryGeneration,
                   demoMapIsVisible, canPersistManualLinkWrites, !isMapEditMode,
                   placements.allSatisfy({ !isReservedFarmLiveTarget($0.target) }),
+                  farmLiveMatchIndexStorage.interactionGate.allowsMaintenance,
                   map.gestures.panGestureRecognizer.state != .began,
                   map.gestures.panGestureRecognizer.state != .changed,
                   !Task.isCancelled else {
@@ -11906,6 +12263,15 @@ struct CampaignMapView: View {
             if renderAutomaticFarmMatches(renderFeatures, placements: placements, index: index, oldKey: oldRenderKey, previousLinks: existingLinks) {
                 farmLiveRenderedGeometryGeneration = mapEditStore.geometryGeneration
             }
+            if let preview = farmLiveSelection,
+               let placement = placements.first(where: { $0.target.id == preview.target.id }),
+               let feature = renderFeatures.first(where: {
+                   UUID(uuidString: $0.properties.id ?? $0.id ?? "") == placement.addressID
+               }),
+               let address = addressTapResult(from: feature) {
+                farmLiveSelection = nil
+                presentLinkedAddressInLocationCard(address, addressId: placement.addressID, context: preview.context)
+            }
             PerfTrace.event("farm_live", "match_index_advanced", fields: ["count": placements.count])
         } catch {
             farmLiveReconciliationKey = nil
@@ -11949,7 +12315,6 @@ struct CampaignMapView: View {
 
     /// A pending manual/townhouse operation reserves its own property, not the farm.
     private func isReservedFarmLiveTarget(_ target: FarmLiveAddressTarget) -> Bool {
-        if farmTownhomePendingTargets[target.id] != nil { return true }
         guard let pending = pendingAddressLink else { return false }
         if pending.context.liveTarget?.id == target.id { return true }
         if let parcel = target.parcelId?.lowercased(), pending.context.parcelId?.lowercased() == parcel { return true }
@@ -12026,6 +12391,7 @@ struct CampaignMapView: View {
         statesTrace.end()
         manager.advanceTownhomeGeometryCache(from: oldKey, links: previousLinks,
             to: key, links: buildingAddressMap)
+        if !manager.hasPreparedTownhomeGeometry(key: key, links: buildingAddressMap) { updateMapData() }
         cachedTileRenderPlan = plan
         cachedTileRenderPlanKey = key + "|" + compact.campaign.assetSignature
         return true
@@ -12138,14 +12504,12 @@ struct CampaignMapView: View {
             applyLinkedHighlight(addressIds: [], buildingIdentifiers: target.buildingId.map { [$0] } ?? [],
                 exactFeature: nil, parcelFeatureIds: target.parcelId.map { [$0] } ?? [], haptic: true)
             if suggestion == nil {
-                let result = await farmLiveSuggestions.resolve(target)
+                let result = await farmLiveSuggestions.resolve(target, online: networkMonitor.isOnline)
                 guard farmLiveSelection?.target.id == target.id else { return }
                 farmLiveSelection?.candidate = result
                 farmLiveSelection?.isResolving = false
             }
-            if let candidate = farmLiveSelection?.candidate {
-                beginAddressLink(candidate, context: context)
-            } else {
+            if farmLiveSelection?.candidate == nil {
                 farmLiveSelection = nil
                 showLocationCard = false
                 buildingAddressPickerContext = context
@@ -12205,7 +12569,7 @@ struct CampaignMapView: View {
         if let coordinate = FarmLiveAddressGeometry.interiorPoint(feature.geometry),
            let id = feature.properties.canonicalBuildingIdentifier {
             presentFarmLiveTarget(.init(id: "building:\(id.lowercased())", parcelId: nil,
-                buildingId: id, geometry: feature.geometry, coordinate: coordinate))
+                buildingId: id, geometry: feature.geometry, coordinate: coordinate, showsTemporaryPin: false))
             return true
         }
         return presentLocationForUnlinkedBuilding(feature, tapPoint: point)
@@ -12382,14 +12746,12 @@ struct CampaignMapView: View {
         for addressId: UUID
     ) -> (parcelId: String?, campaignParcelId: String?, hasParcelLink: Bool)? {
         let targetId = addressId.uuidString.lowercased()
-        let parcelFeatures = (featuresService.parcels(for: campaignId)?.features ?? []) + visibleParcelFeatures
-
-        for feature in parcelFeatures {
-            let parcelAddressIds = ([feature.properties.addressId].compactMap { $0 } + (feature.properties.addressIds ?? []))
-                .compactMap { nonEmptyParcelValue($0) }
-                .map { $0.lowercased() }
-            guard parcelAddressIds.contains(targetId) else { continue }
-
+        let parcelIndex: SessionMapFeatureIndex<ParcelFeature> = selectionGeometryValue("selectionParcelsByAddress") {
+            SessionMapFeatureIndex((featuresService.parcels(for: campaignId)?.features ?? []) + visibleParcelFeatures) {
+                normalizedSelectionIdentifiers([$0.properties.addressId].compactMap { $0 } + ($0.properties.addressIds ?? []))
+            }
+        }
+        for feature in parcelIndex.matching([targetId]) {
             return (
                 parcelId: firstNonEmptyParcelValue([
                     feature.properties.parcelId,
@@ -12424,7 +12786,7 @@ struct CampaignMapView: View {
     private func parcelMetadata(
         containing coordinate: CLLocationCoordinate2D
     ) -> (parcelId: String?, campaignParcelId: String?, hasParcelLink: Bool)? {
-        if !mapEditStore.hasEdits(campaignId), let index = featuresService.compactFieldIndex(for: campaignId) {
+        if !mapEditStore.storedState(for: campaignId).hasParcelGeometryChanges, let index = featuresService.compactFieldIndex(for: campaignId) {
             guard let parcel = index.parcelContaining(longitude: coordinate.longitude, latitude: coordinate.latitude) else {
                 return nil
             }
@@ -12667,12 +13029,33 @@ struct CampaignMapView: View {
         manualShapeMessage = nil
     }
 
-    private func clearEditorPreview() {
+    private func clearEditorPreview(refreshSelection: Bool = true) {
         mapEditStore.preview(campaignId, changes: nil)
         layerManager?.updateParcelSelection(featureIds: editorPreviewParcelIDs, isSelected: false)
         layerManager?.updateBuildingSelection(identifiers: editorPreviewBuildingIDs, isSelected: false)
         editorPreviewParcelIDs = []; editorPreviewBuildingIDs = []
-        for item in editorSelection { setEditorSelectionState(item, selected: true) }
+        if refreshSelection {
+            for item in editorSelection { setEditorSelectionState(item, selected: true) }
+        }
+    }
+
+    private func reconcileEditorGeometry(_ geometryGeneration: Int) {
+        if farmLiveRenderedGeometryGeneration != geometryGeneration {
+            lastLayerVisibilitySignature = nil
+            updateMapData()
+        } else {
+            PerfTrace.event("farm_live", "full_map_refresh_avoided")
+        }
+        if editorDrag == nil {
+            // Automatic placements already advanced this relationship map.
+            if farmLiveAppliedGeometryGeneration != geometryGeneration { refreshEditorLinkMap() }
+            if featuresService.hasLoadedCampaignData(campaignId: campaignId), sessionManager.sessionId != nil,
+               sessionManager.campaignId == UUID(uuidString: campaignId) {
+                let targets = sessionTargets(for: sessionManager.sessionMode)
+                sessionManager.applyMapCorrectionTargets(targets)
+                refreshSessionTargetMappings(for: targets)
+            }
+        }
     }
 
     private func refreshEditorLinkMap() {
@@ -12844,7 +13227,19 @@ struct CampaignMapView: View {
     }
 
     private func updateEditorMove(at point: CGPoint) {
-        guard editorDrag != nil, Date().timeIntervalSince(editorLastPreviewTime) >= 0.08 else { return }
+        guard let drag = editorDrag else { return }
+        if drag.item.kind == .address,
+           let origin = CampaignMapEditPlanner.center(drag.geometry) {
+            let current = currentMapCoordinate(for: point)
+            // Only move the lightweight cursor during the gesture. Resolve parcel
+            // and roof links once, from the final location, when the finger lifts.
+            layerManager?.updateEditorAddressHighlight(coordinate: .init(
+                latitude: origin.latitude + (current.latitude - drag.start.latitude),
+                longitude: origin.longitude + (current.longitude - drag.start.longitude)
+            ))
+            return
+        }
+        guard Date().timeIntervalSince(editorLastPreviewTime) >= 0.08 else { return }
         editorLastPreviewTime = Date()
         do {
             guard let proposal = try editorMoveProposal(at: point) else { return }
@@ -12875,8 +13270,13 @@ struct CampaignMapView: View {
         }
         do {
             guard let proposal = try editorMoveProposal(at: point) else { clearEditorPreview(); return }
-            if proposal.choices.isEmpty { saveEditorProposal(proposal) }
-            else {
+            if proposal.choices.isEmpty {
+                if saveEditorProposal(proposal), drag.item.kind == .address {
+                    let message = manualShapeMessage
+                    clearEditorSelection()
+                    manualShapeMessage = message
+                }
+            } else {
                 mapEditStore.preview(campaignId, changes: proposal.changes)
                 pendingEditorProposal = .init(proposal: proposal)
             }
@@ -12894,8 +13294,25 @@ struct CampaignMapView: View {
                     throw CampaignMapEditError.changedSinceUndo
                 }
             }
+            let movedIDs = Set(proposal.changes.filter { $0.kind == .address && $0.value?.geometry != nil && $0.value?.hidden != true }.map { $0.item.featureID })
+            let movedAddresses = movedIDs.isEmpty ? [] : editorSnapshot.addresses.filter { movedIDs.contains(CampaignMapEdits.addressItem($0).featureID) }
             try mapEditStore.commit(campaignId, title: proposal.title, changes: proposal.changes)
-            clearEditorPreview()
+            if !movedAddresses.isEmpty, let manager = layerManager {
+                let trace = PerfTrace.begin("map_edit", "immediate_moved_pins", fields: ["count": movedAddresses.count])
+                let corrected = CampaignMapEdits.snapshot(buildings: [], addresses: movedAddresses, parcels: [],
+                    state: mapEditStore.storedState(for: campaignId)).addresses
+                do {
+                    try manager.moveAddressPinsImmediately(corrected)
+                    immediateEditorGeometryGeneration = mapEditStore.geometryGeneration
+                    trace.end()
+                } catch {
+                    // The regular refresh still applies the durable correction.
+                    trace.end(status: "full_refresh_fallback")
+                }
+            }
+            // The callers clear address selections after a move or hide.
+            // Avoid materializing the whole corrected map just to move a highlight.
+            clearEditorPreview(refreshSelection: !proposal.changes.allSatisfy { $0.kind == .address })
             manualShapeMessage = proposal.message + " Undo is available."
             HapticManager.success()
             return true
@@ -12906,13 +13323,69 @@ struct CampaignMapView: View {
         }
     }
 
+    private func hideAddressPinFromCard(_ id: UUID) {
+        guard editorSnapshot.addresses.contains(where: { CampaignMapEdits.addressItem($0) == CampaignMapItem(.address, id.uuidString) }) else {
+            manualShapeMessage = "This address pin is unavailable on the map."
+            return
+        }
+        hideEditorPins([.init(.address, id.uuidString)], openTools: true)
+    }
+
+    private func hideEditorPins(_ items: Set<CampaignMapItem>, openTools: Bool = false) {
+        do {
+            let proposal = try CampaignMapEditPlanner.pinVisibility(items, hidden: true, state: mapEditStore.storedState(for: campaignId))
+            guard saveEditorProposal(proposal) else { return }
+            layerManager?.removeAddressPinsImmediately(Set(items.map(\.featureID)))
+            if openTools { enterMapEditMode() }
+            else { clearEditorSelection(); activeMapEditTool = .select }
+            manualShapeMessage = "Pin\(items.count == 1 ? "" : "s") hidden. Undo or restore from Hidden pins."
+        } catch { manualShapeMessage = error.localizedDescription }
+    }
+
+    private struct HiddenAddressPin: Identifiable {
+        let feature: AddressFeature
+        var id: CampaignMapItem { CampaignMapEdits.addressItem(feature) }
+    }
+
+    private var hiddenPinsSheet: some View {
+        let pins = featuresService.hiddenAddressPins(for: campaignId)
+        return NavigationStack {
+            List {
+                if pins.isEmpty { Text("No hidden pins are available.").foregroundStyle(.secondary) }
+                ForEach(pins.map { HiddenAddressPin(feature: $0) }) { pin in
+                    let item = pin.id
+                    let label = pin.feature.properties.formatted ?? [pin.feature.properties.houseNumber, pin.feature.properties.streetName]
+                        .compactMap { $0 }.joined(separator: " ")
+                    Button {
+                        do {
+                            let proposal = try CampaignMapEditPlanner.pinVisibility([item], hidden: false, state: mapEditStore.storedState(for: campaignId))
+                            _ = saveEditorProposal(proposal)
+                        } catch { manualShapeMessage = error.localizedDescription }
+                        showHiddenPins = false
+                    } label: {
+                        HStack {
+                            Text(label.isEmpty ? item.featureID : label).foregroundStyle(.primary)
+                            Spacer()
+                            Text("Restore")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Hidden pins")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showHiddenPins = false } } }
+        }
+        .tint(.red)
+    }
+
     private func deleteEditorSelection() {
         do {
             let proposal = try CampaignMapEditPlanner.deletion(editorSelection, snapshot: editorSnapshot, state: mapEditStore.storedState(for: campaignId))
             guard saveEditorProposal(proposal) else { return }
+            layerManager?.removeAddressPinsImmediately(Set(editorSelection.filter { $0.kind == .address }.map(\.featureID)))
             clearEditorSelection()
             activeMapEditTool = .select
-            manualShapeMessage = nil
+            manualShapeMessage = "Removed from the campaign map. Undo is available."
         } catch { manualShapeMessage = error.localizedDescription }
     }
 
@@ -13327,6 +13800,12 @@ struct CampaignMapView: View {
         highlightAddress(addressId, haptic: false)
     }
 
+    private func renderedAddressFeatures(_ addresses: [AddressFeature], buildings: [BuildingFeature],
+                                         parcels: [ParcelFeature]) -> [AddressFeature] {
+        guard !usesStandardPinsRenderer, parcels.isEmpty, !buildings.isEmpty else { return addresses }
+        return FarmLiveAddressGeometry.linkedPins(addresses, buildings: buildings)
+    }
+
     private func refreshAddressModelLayersOnly(reason: String) {
         guard let manager = layerManager else { return }
         if featuresService.compactFieldIndex(for: campaignId) != nil {
@@ -13339,8 +13818,8 @@ struct CampaignMapView: View {
             "campaign": campaignId,
             "reason": reason
         ])
-        let addresses = visibleAddressFeatures
         let buildings = visibleBuildingFeatures
+        let addresses = renderedAddressFeatures(visibleAddressFeatures, buildings: buildings, parcels: visibleParcelFeatures)
         let manualPinCount = addresses.filter(isManualPinAddressFeature).count
 
         manager.updateAddressNumberLabels(
@@ -13492,7 +13971,7 @@ struct CampaignMapView: View {
                 if selectedBuilding != nil {
                     handleDeleteManualUnit(selectedAddress, building: selectedBuilding)
                 } else {
-                    handleDeleteAddress(selectedAddress)
+                    handleDeleteAddress(selectedAddress.addressId)
                 }
                 return
             }
@@ -13512,7 +13991,7 @@ struct CampaignMapView: View {
             if selectedBuilding != nil {
                 handleDeleteManualUnit(selectedAddress, building: selectedBuilding)
             } else {
-                handleDeleteAddress(selectedAddress)
+                handleDeleteAddress(selectedAddress.addressId)
             }
             return
         }
@@ -13757,6 +14236,8 @@ struct CampaignMapView: View {
     /// Reuses the established map-edit journal: the field ID keeps its outcomes,
     /// contacts and notes, while one reversible command replaces its placement.
     private func scheduleManualPinPropertyNormalization() {
+        // Automatic pin edits can invalidate the geometry already preparing for first draw.
+        guard !isFarmMap || hasCompletedInitialFarmRender else { return }
         guard manualPinPropertyTask == nil, demoMapIsVisible, !isMapEditMode,
               networkMonitor.isOnline, canPersistManualLinkWrites,
               quickStartStandardTapTasks.isEmpty,
@@ -14332,8 +14813,7 @@ struct CampaignMapView: View {
                 let sessionTargetId = sessionTargetIdForAddress(addressId: address.addressId)
                 let shouldLogSessionCompletion = sessionManager.sessionId != nil &&
                     sessionTargetId != nil &&
-                    status != .none &&
-                    status != .untouched
+                    status.countsAsSessionDoor
                 let updatedRow = try await VisitsAPI.shared.updateStatus(
                     addressId: address.addressId,
                     campaignId: campaignUUID,
@@ -14438,11 +14918,104 @@ struct CampaignMapView: View {
         )
     }
 
+    private func applyCreatedBuildingDoor(
+        _ response: ManualAddressCreateResponse,
+        context: BuildingAddressPickerContext,
+        coordinate: CLLocationCoordinate2D
+    ) {
+        upsertAddressFeatureLocally(response.address, coordinate: coordinate,
+            buildingId: context.id, source: "manual", parcelMetadata: (nil, nil, false))
+        finishStackingDoor(response.address.id, context: context)
+    }
+
+    private func finishStackingDoor(_ addressId: UUID, context: BuildingAddressPickerContext) {
+        let identifiers = normalizedSelectionIdentifiers([context.id] + context.buildingIdentifiers)
+        let linkedIds = deduplicatedAddressIds(
+            currentLinkedAddressIdsForBuildingMutation(identifiers: identifiers)
+                + (context.stackedAddressIds ?? []) + [addressId]
+        )
+        applyExclusiveManualLink(addressId: addressId, targetIdentifiers: identifiers, linkedAddressIds: linkedIds)
+        updateBuildingLinkFeatureState(identifiers: identifiers, linkedAddressIds: linkedIds)
+        // Keep the parcel highlight and its existing scope when adding from a parcel.
+        if let scope = selectedParcelAddressIds {
+            selectedParcelAddressIds = deduplicatedAddressIds(scope + [addressId])
+        }
+        lastStackedDoorId = addressId
+        selectedAddressIdForCard = nil
+        showLocationCard = true
+        locationCardReloadToken += 1
+        refreshTownhomeStatusOverlay()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    @MainActor
+    private func addInlineBuildingUnit(_ label: String, building: BuildingProperties?, address: MapLayerManager.AddressTapResult?) async throws {
+        guard requireManualLinkWriteReadiness(),
+              let context = makeBuildingUnitsContext(building: building, address: address) else {
+            throw BuildingUnitLabels.ValidationError("Wait for the building to finish loading, then try again.")
+        }
+        guard let unit = try BuildingUnitLabels.single(label).first else {
+            throw BuildingUnitLabels.ValidationError("Enter a unit number.")
+        }
+        let cachedUnits = await context.cachedUnits(campaignId: campaignId)
+        guard !context.existingUnits.contains(unit), !cachedUnits.contains(unit) else {
+            throw BuildingUnitLabels.ValidationError("Unit \(unit) is already on this card.")
+        }
+        let base = BuildingUnitLabels.baseAddress(context.address)
+        guard !base.isEmpty else {
+            throw BuildingUnitLabels.ValidationError("Set the building's street address before adding units.")
+        }
+        let street = String(base.split(separator: ",").first ?? "")
+        let parts = street.split(separator: " ", maxSplits: 1).map(String.init)
+        let hasNumber = parts.first?.first?.isNumber == true
+        let response = try await BuildingLinkService.shared.createManualAddress(
+            campaignId: campaignId,
+            input: ManualAddressCreateInput(
+                coordinate: context.coordinate,
+                formatted: BuildingUnitLabels.formattedAddress(base: base, unit: unit),
+                houseNumber: hasNumber ? parts.first : nil,
+                streetName: hasNumber ? (parts.count > 1 ? parts[1] : nil) : street,
+                locality: nil, region: nil, postalCode: nil, country: nil,
+                buildingId: context.id, addressProvenance: "manual_unit"),
+            syncBehavior: .enqueueAndReturnLocal)
+        let cardBuildingId = building?.canonicalBuildingIdentifier ?? building?.id
+            ?? address?.buildingGersId ?? address?.gersId ?? context.id
+        UserDefaults.standard.set(true, forKey: BuildingUnitLabels.cardPreferenceKey(
+            campaignId: campaignId, buildingId: cardBuildingId))
+        applyCreatedBuildingDoor(response, context: BuildingAddressPickerContext(
+            id: context.id, buildingTitle: base, buildingIdentifiers: context.buildingIdentifiers,
+            seedCoordinate: context.coordinate, stackedAddressIds: address.map { [$0.addressId] }
+        ), coordinate: context.coordinate)
+    }
+
+    private func makeBuildingUnitsContext(building: BuildingProperties?, address: MapLayerManager.AddressTapResult?) -> BuildingUnitsContext? {
+        guard let context = addressPickerContext(building: building, address: address),
+              let coordinate = context.seedCoordinate else {
+            manualShapeMessage = "Select a building before adding units."
+            return nil
+        }
+        let linkedIds = Set(currentLinkedAddressIdsForBuildingMutation(identifiers: context.buildingIdentifiers))
+        let identifiers = Set((context.buildingIdentifiers + [context.id]).map { $0.lowercased() })
+        let existingUnits = (featuresService.addresses(for: campaignId)?.features ?? []).compactMap { feature -> String? in
+            let id = (feature.properties.id ?? feature.id).flatMap(UUID.init(uuidString:))
+            let buildingId = feature.properties.buildingGersId?.lowercased()
+            guard id.map({ linkedIds.contains($0) }) == true || buildingId.map({ identifiers.contains($0) }) == true else { return nil }
+            return BuildingUnitLabels.unit(in: feature.properties.formatted ?? "")
+                ?? feature.properties.unit?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        }
+        let title = address?.formatted ?? context.buildingTitle
+        return BuildingUnitsContext(id: context.id,
+            address: ["Choose Address", AutomaticBuildingLocation.placeholder].contains(title) ? "" : title,
+            buildingIdentifiers: context.buildingIdentifiers,
+            coordinate: coordinate, existingUnits: Set(existingUnits))
+    }
+
     private func presentAddressPicker(
         building: BuildingProperties?,
         address: MapLayerManager.AddressTapResult?,
         startsWithReverseGeocode: Bool = false,
-        seedCoordinateOverride: CLLocationCoordinate2D? = nil
+        seedCoordinateOverride: CLLocationCoordinate2D? = nil,
+        stacksAddress: Bool = false
     ) {
         guard let context = addressPickerContext(
             building: building,
@@ -14457,9 +15030,13 @@ struct CampaignMapView: View {
             buildingTitle: context.buildingTitle,
             buildingIdentifiers: context.buildingIdentifiers,
             seedCoordinate: context.seedCoordinate,
-            startsWithReverseGeocode: startsWithReverseGeocode
+            startsWithReverseGeocode: startsWithReverseGeocode,
+            stackedAddressIds: stacksAddress ? deduplicatedAddressIds(
+                currentLinkedAddressIdsForBuildingMutation(identifiers: context.buildingIdentifiers)
+                    + (address.map { [$0.addressId] } ?? [])
+            ) : nil
         )
-        showLocationCard = false
+        if !stacksAddress { showLocationCard = false }
     }
 
     private func createManualAddressFromPicker(_ context: BuildingAddressPickerContext, suggestion: BuildingAddressCandidate? = nil) {
@@ -14489,6 +15066,14 @@ struct CampaignMapView: View {
             return
         }
 
+        if context.stackedAddressIds != nil {
+            pendingManualAddressDraft = PendingManualAddressDraft(
+                coordinate: seedCoordinate, linkedBuildingId: context.id,
+                prefilledAddressText: suggestion?.displayAddress, stackedAddressContext: context
+            )
+            return
+        }
+
         let prefilledAddress = ["Choose Address", AutomaticBuildingLocation.placeholder].contains(context.buildingTitle)
             ? nil : context.buildingTitle
         pendingManualAddressDraft = PendingManualAddressDraft(
@@ -14503,9 +15088,6 @@ struct CampaignMapView: View {
     @MainActor
     private func beginAddressLink(_ candidate: BuildingAddressCandidate, context: BuildingAddressPickerContext) {
         guard pendingAddressLink == nil || pendingAddressLinkError != nil else { return }
-        let siblings = context.liveTarget.map { FarmLiveAddressGeometry.townhouseSiblings(of: $0, targets: farmLiveAllTargets) } ?? []
-        let precedingBatch = farmTownhomeSaveTask
-        precedingBatch?.cancel()
         pendingAddressLink = (candidate, context)
         pendingAddressLinkError = nil
         showLocationCard = true
@@ -14515,129 +15097,16 @@ struct CampaignMapView: View {
             defer { saveTrace.end(status: pendingAddressLinkError == nil ? "saved" : "failed") }
             // Give the picker dismissal and the saving card a frame before map work starts.
             await Task.yield()
-            // Finish any in-flight local write before matching this user's next tap.
-            await precedingBatch?.value
             do {
                 try await linkAddressCandidate(candidate, to: context)
                 pendingAddressLink = nil
                 farmLiveSelection = nil
                 if let id = context.liveTarget?.id {
                     farmLiveSuggestions.remove(id)
-                    farmTownhomeSavedTargets.insert(id)
-                    farmTownhomePendingTargets.removeValue(forKey: id)
                 }
                 scheduleFarmLiveSuggestions()
-                saveTownhouseSuggestionsInBackground(siblings, confirmed: candidate)
             } catch {
                 pendingAddressLinkError = error.localizedDescription
-            }
-        }
-    }
-
-    /// A row save never changes selection or opens another card. Foreground taps take priority.
-    @MainActor
-    private func saveTownhouseSuggestionsInBackground(_ targets: [FarmLiveAddressTarget], confirmed: BuildingAddressCandidate) {
-        guard requireManualLinkWriteReadiness() else { return }
-        for target in targets where !farmTownhomeSavedTargets.contains(target.id) {
-            farmTownhomePendingTargets[target.id] = target
-        }
-        farmTownhomeAcceptedCandidates.append(confirmed)
-        let queuedTargets = Array(farmTownhomePendingTargets.values).sorted { $0.id < $1.id }
-        guard !queuedTargets.isEmpty else { return }
-        farmTownhomeSaveTask = Task { @MainActor in
-            var accepted = farmTownhomeAcceptedCandidates
-            var usedAddressIDs = Set<UUID>()
-            var changed = false
-            var additions: [AddressFeature] = []
-            var savedLinks: [String: [UUID]] = [:]
-            let batchIndex = CampaignAddressMatchIndex()
-            let batchKey = UUID().uuidString
-            let loaded = featuresService.addresses(for: campaignId)?.features ?? []
-            let batchAddresses = loaded.isEmpty ? visibleAddressFeatures : loaded
-            let trace = PerfTrace.begin("farm_live", "townhouse_background_save")
-            defer {
-                trace.end(status: Task.isCancelled ? "interrupted" : "complete")
-                if changed {
-                    // Local features and map-edit observers already publish this batch.
-                    // Reloading the whole campaign repeats geometry/session preparation
-                    // and can race the still-pending outbox writes.
-                    publishTownhouseFeatures(additions)
-                    // The foreground placement initially records only the first
-                    // address. Include the siblings before rebuilding the roof:
-                    // an explicit one-address map otherwise suppresses slices.
-                    for (buildingID, addressIDs) in savedLinks {
-                        var linked = buildingAddressMap[buildingID] ?? []
-                        for addressID in addressIDs where !linked.contains(addressID) {
-                            linked.append(addressID)
-                        }
-                        buildingAddressMap[buildingID] = linked
-                    }
-                    refreshTownhomeStatusOverlay()
-                    Task { @MainActor in
-                        await OfflineSyncCoordinator.shared.refreshPendingCount()
-                        if NetworkMonitor.shared.isOnline { OfflineSyncCoordinator.shared.scheduleProcessOutbox() }
-                    }
-                }
-            }
-            farmLiveSuggestions.prefetch(queuedTargets)
-            for target in queuedTargets {
-                guard !Task.isCancelled else { return }
-                guard !farmTownhomeSavedTargets.contains(target.id),
-                      let parcelID = target.parcelId, let buildingID = target.buildingId else { continue }
-                var suggestion = farmLiveSuggestions.candidate(for: target.id)
-                if suggestion == nil { suggestion = await farmLiveSuggestions.resolve(target) }
-                guard !Task.isCancelled else { return }
-                guard let suggestion, !accepted.contains(where: {
-                    UnlinkedHomeAddressResolver.addressesMatch(
-                        reverseHouseNumber: suggestion.houseNumber, reverseStreetName: suggestion.resolvedStreetName,
-                        reversePostalCode: suggestion.postalCode, reverseFormatted: suggestion.displayAddress,
-                        candidateHouseNumber: $0.houseNumber, candidateStreetName: $0.resolvedStreetName,
-                        candidatePostalCode: $0.postalCode, candidateFormatted: $0.displayAddress)
-                }) else { continue }
-                do {
-                    let matchedFeature = await batchIndex.match(suggestion, key: batchKey, features: batchAddresses)
-                    let existing = matchedFeature.flatMap { addressTapResult(from: $0) }
-                    let savedAddressID: UUID
-                    guard !Task.isCancelled else { return }
-                    if let existing {
-                        guard usedAddressIDs.insert(existing.addressId).inserted else { continue }
-                        let change = CampaignMapEditPlanner.addressParcelLink(
-                            addressId: existing.addressId.uuidString, parcelId: parcelID,
-                            coordinate: target.coordinate, buildingId: buildingID,
-                            state: mapEditStore.storedState(for: campaignId), sourceRevision: currentDiamondManifest?.geometryEtag)
-                        try mapEditStore.commit(campaignId, title: "Link townhouse address", changes: [change])
-                        savedAddressID = existing.addressId
-                    } else {
-                        // A number-only match may be ambiguous; never create a second record for it.
-                        guard !hasVisibleUnlinkedFarmAddress(suggestion) else { continue }
-                        let response = try await BuildingLinkService.shared.createManualAddress(
-                            campaignId: campaignId,
-                            input: ManualAddressCreateInput(coordinate: target.coordinate,
-                                formatted: suggestion.displayAddress, houseNumber: suggestion.houseNumber,
-                                streetName: suggestion.resolvedStreetName, locality: suggestion.locality,
-                                region: suggestion.region, postalCode: suggestion.postalCode, country: suggestion.country,
-                                buildingId: buildingID, addressProvenance: "manual", userConfirmed: true,
-                                parcelId: parcelID, campaignParcelId: parcelID, hasParcelLink: true),
-                            addressId: suggestion.id, syncBehavior: .enqueueAndReturnLocal, scheduleImmediateSync: false)
-                        if let feature = upsertAddressFeatureLocally(response.address, coordinate: target.coordinate,
-                            buildingId: buildingID, source: "manual", parcelMetadata: (parcelID, parcelID, true), publish: false) {
-                            additions.append(feature)
-                        }
-                        usedAddressIDs.insert(response.address.id)
-                        savedAddressID = response.address.id
-                    }
-                    savedLinks[buildingID.lowercased(), default: []].append(savedAddressID)
-                    accepted.append(suggestion)
-                    farmTownhomeAcceptedCandidates.append(suggestion)
-                    farmTownhomeSavedTargets.insert(target.id)
-                    farmTownhomePendingTargets.removeValue(forKey: target.id)
-                    farmLiveSuggestions.remove(target.id)
-                    changed = true
-                } catch {
-                    PerfTrace.event("farm_live", "townhouse_background_save_failed")
-                    // Leave failed suggestions available for a later explicit retry.
-                }
-                await Task.yield()
             }
         }
     }
@@ -14827,7 +15296,7 @@ struct CampaignMapView: View {
         _ candidate: BuildingAddressCandidate,
         to context: BuildingAddressPickerContext
     ) async throws {
-        guard requireManualLinkWriteReadiness() else { return }
+        guard requireManualLinkWriteReadiness() else { throw ManualAddressPlacementError.mapLoading }
         if let parcelId = context.parcelId {
             try await linkAddressCandidate(candidate, toParcel: parcelId, context: context)
             return
@@ -14856,31 +15325,48 @@ struct CampaignMapView: View {
             for: context,
             fallback: linkedCoordinate
         )
-        if candidate.isReverseGeocode,
-           let existingMatch = await matchingCampaignAddress(for: candidate) {
-            try saveAddressBuildingPlacement(existingMatch.address.addressId, buildingId: context.id,
-                                             coordinate: placementCoordinate)
+        let existingMatch = candidate.isReverseGeocode ? await matchingCampaignAddress(for: candidate) : nil
+        let parcel = context.stackedAddressIds == nil ? parcelMetadata(containing: placementCoordinate) : nil
+        let singleRoof = parcel == nil && (candidate.isReverseGeocode || context.stackedAddressIds == nil)
+        let roofIdentifiers = context.buildingIdentifiers + [context.id]
+        let existingAddressId = candidate.isReverseGeocode ? existingMatch?.address.addressId : candidate.id
+        if singleRoof, try checkSingleRoofAddress(existingAddressId, identifiers: roofIdentifiers) {
+            if let existingAddressId, let address = visibleAddressTapResult(addressId: existingAddressId) ?? existingMatch?.address {
+                farmLiveSelection = nil
+                presentLinkedAddressInLocationCard(address, addressId: existingAddressId, context: context)
+            }
+            return
+        }
+        if let existingMatch {
+            try persistPickedAddress(existingMatch.address.addressId, context: context, coordinate: placementCoordinate)
             linkedAddressId = existingMatch.address.addressId
             linkedAddress = existingMatch.address
             mutationLinkedAddressIds = nil
             createdManualAddress = false
             resolvedLinkedCoordinate = placementCoordinate
         } else if candidate.isReverseGeocode {
+            try ensureNewStackedAddress(candidate.id, context: context)
             if context.liveTarget != nil && hasVisibleUnlinkedFarmAddress(candidate) {
                 throw existingFarmNumberError
             }
-            let parcel = parcelMetadata(containing: placementCoordinate)
+            let confirmed: BuildingAddressCandidate
+            if candidate.source == "mapbox_temporary", let target = context.liveTarget {
+                confirmed = try await farmLiveSuggestions.confirmedCandidate(candidate, for: target)
+                if singleRoof { _ = try checkSingleRoofAddress(nil, identifiers: roofIdentifiers) }
+            } else {
+                confirmed = candidate
+            }
             let response = try await BuildingLinkService.shared.createManualAddress(
                 campaignId: campaignId,
                 input: ManualAddressCreateInput(
                     coordinate: placementCoordinate,
-                    formatted: candidate.displayAddress,
-                    houseNumber: candidate.houseNumber,
-                    streetName: candidate.resolvedStreetName,
-                    locality: candidate.locality,
-                    region: candidate.region,
-                    postalCode: candidate.postalCode,
-                    country: candidate.country,
+                    formatted: confirmed.displayAddress,
+                    houseNumber: confirmed.houseNumber,
+                    streetName: confirmed.resolvedStreetName,
+                    locality: confirmed.locality,
+                    region: confirmed.region,
+                    postalCode: confirmed.postalCode,
+                    country: confirmed.country,
                     buildingId: context.id,
                     addressProvenance: "mapbox_reverse_geocode",
                     userConfirmed: true,
@@ -14903,7 +15389,7 @@ struct CampaignMapView: View {
             // Restrict this fast path to a brand-new detached-home address on
             // an unchanged, fully installed canonical map. Other cases use the
             // existing full pipeline (including townhouse segmentation).
-            if basePlanIsCurrent, let basePlan, let baseGeometryKey,
+            if context.stackedAddressIds == nil, basePlanIsCurrent, let basePlan, let baseGeometryKey,
                baseGeometryKey == stableGeometryCacheKey, baseManager === layerManager,
                mapDataUpdateTask == nil, !mapDataUpdatePending,
                activeRouteWorkContext == nil, !isCampaignStandardPinsMode,
@@ -14929,14 +15415,13 @@ struct CampaignMapView: View {
                 coordinate: placementCoordinate,
                 buildingId: context.id,
                 source: candidate.source ?? "mapbox_reverse_geocode",
-                parcelMetadata: parcel
+                parcelMetadata: context.stackedAddressIds == nil ? parcel : (nil, nil, false)
             )
             placedFeature = featuresService.addresses(for: campaignId)?.features.last {
                 ($0.properties.id ?? $0.id ?? "").caseInsensitiveCompare(linkedAddressId.uuidString) == .orderedSame
             }
         } else {
-            try saveAddressBuildingPlacement(candidate.id, buildingId: context.id,
-                                             coordinate: placementCoordinate)
+            try persistPickedAddress(candidate.id, context: context, coordinate: placementCoordinate)
             linkedAddressId = candidate.id
             linkedAddress = addressTapResult(
                 from: candidate,
@@ -14949,6 +15434,12 @@ struct CampaignMapView: View {
         }
 
         saveTrace.end(status: "saved")
+        if context.stackedAddressIds != nil {
+            if candidate.isReverseGeocode { reverseGeocodedAddressIds.insert(linkedAddressId) }
+            finishStackingDoor(linkedAddressId, context: context)
+            return
+        }
+
         // Let SwiftUI display the saved address before rebuilding map overlays.
         // The address and its sync intent are already durable at this point.
         buildingAddressPickerContext = nil
@@ -15078,6 +15569,7 @@ struct CampaignMapView: View {
                 currentUserId: AuthManager.shared.user?.id,
                 covered: Set((workspaceCoverage?.homes ?? []).filter(\.isLocked).map(\.address_id)))
         }
+        updateMapData()
         guard let newKey = stableGeometryCacheKey else { return false }
         cachedTileRenderPlan = plan
         cachedTileRenderPlanKey = newKey + "|" + index.campaign.assetSignature
@@ -15121,6 +15613,37 @@ struct CampaignMapView: View {
         }
         trace.end(status: "applied", fields: ["overlayAddresses": nextPlan.addressEdits.count])
         return true
+    }
+
+    private func persistPickedAddress(_ addressId: UUID, context: BuildingAddressPickerContext,
+                                      coordinate: CLLocationCoordinate2D) throws {
+        if context.stackedAddressIds != nil {
+            try persistStackedAddress(addressId, context: context)
+        } else {
+            try saveAddressBuildingPlacement(addressId, buildingId: context.id, coordinate: coordinate)
+        }
+    }
+
+    private func persistStackedAddress(_ addressId: UUID, context: BuildingAddressPickerContext) throws {
+        guard canPersistManualLinkWrites else { throw ManualAddressPlacementError.mapLoading }
+        try ensureNewStackedAddress(addressId, context: context)
+        let change = CampaignMapEditPlanner.stackAddress(addressId: addressId.uuidString, buildingId: context.id,
+            state: mapEditStore.storedState(for: campaignId), sourceRevision: currentDiamondManifest?.geometryEtag)
+        try mapEditStore.commit(campaignId, title: "Add address to building", changes: [change])
+    }
+
+    /// Returns true when this link is already present.
+    private func checkSingleRoofAddress(_ addressId: UUID?, identifiers: [String]) throws -> Bool {
+        let current = currentLinkedAddressIdsForBuildingMutation(identifiers: identifiers)
+        if let addressId, current.contains(addressId) { return true }
+        guard current.isEmpty else { throw ManualAddressPlacementError.occupiedBuilding }
+        return false
+    }
+
+    private func ensureNewStackedAddress(_ addressId: UUID, context: BuildingAddressPickerContext) throws {
+        if context.stackedAddressIds?.contains(addressId) == true {
+            throw BuildingUnitLabels.ValidationError("This address is already on this card.")
+        }
     }
 
     private func manualLinkPlacementCoordinate(
@@ -15393,8 +15916,7 @@ struct CampaignMapView: View {
         buildingId: String?,
         source: String?,
         parcelMetadata: (parcelId: String?, campaignParcelId: String?, hasParcelLink: Bool)? = nil,
-        renderAsManualPin: Bool = false,
-        publish: Bool = true
+        renderAsManualPin: Bool = false
     ) -> AddressFeature? {
         guard let geometry = pointGeometry(for: coordinate) else { return nil }
 
@@ -15429,7 +15951,6 @@ struct CampaignMapView: View {
             properties: properties
         )
 
-        guard publish else { return feature }
         var collection = featuresService.addresses ?? AddressFeatureCollection(type: "FeatureCollection", features: [])
         if let index = collection.features.firstIndex(where: {
             (($0.properties.id ?? $0.id ?? "").lowercased()) == addressId
@@ -15439,16 +15960,14 @@ struct CampaignMapView: View {
             collection.features.append(feature)
         }
         featuresService.addresses = collection
+        // A new address owns this relationship before immutable parcel tiles
+        // contain its ID. Register every save path, including reverse-geocoded
+        // building and parcel-only addresses, so the next parcel tap reopens it.
+        if metadata?.hasParcelLink == true {
+            layerManager?.linkManualPinToParcel(addressId: address.id,
+                parcelIds: [metadata?.parcelId, metadata?.campaignParcelId].compactMap { $0 })
+        }
         return feature
-    }
-
-    private func publishTownhouseFeatures(_ additions: [AddressFeature]) {
-        guard !additions.isEmpty else { return }
-        var collection = featuresService.addresses ?? AddressFeatureCollection(type: "FeatureCollection", features: [])
-        let ids = Set(additions.compactMap { $0.properties.id?.lowercased() })
-        collection.features.removeAll { ids.contains(($0.properties.id ?? $0.id ?? "").lowercased()) }
-        collection.features.append(contentsOf: additions)
-        featuresService.addresses = collection
     }
 
     private func updateAddressFeatureBuildingLink(addressId: UUID, buildingId: String) {
@@ -15640,6 +16159,7 @@ struct CampaignMapView: View {
         presentSelection: Bool = true,
         parcelMetadata: (parcelId: String?, campaignParcelId: String?, hasParcelLink: Bool)? = nil
     ) -> MapLayerManager.AddressTapResult {
+        let parcelMetadata = parcelMetadata ?? self.parcelMetadata(containing: coordinate)
         let baseAddress = addressTapResult(
             from: address,
             fallbackFormatted: address.formatted,
@@ -15661,12 +16181,6 @@ struct CampaignMapView: View {
             parcelMetadata: parcelMetadata,
             renderAsManualPin: renderAsManualPin
         )
-        if renderAsManualPin, let parcelMetadata, parcelMetadata.hasParcelLink {
-            layerManager?.linkManualPinToParcel(
-                addressId: address.id,
-                parcelIds: [parcelMetadata.parcelId, parcelMetadata.campaignParcelId].compactMap { $0 }
-            )
-        }
         // The inserted feature already has this coordinate. Reassigning the
         // entire campaign collection for a new pin caused another map rebuild.
         refreshAddressModelLayersOnly(reason: renderAsManualPin ? "manual_pin_drop" : "address_confirmed")
@@ -15894,12 +16408,14 @@ struct CampaignMapView: View {
 
     private func townhouseContext(for address: MapLayerManager.AddressTapResult) -> TownhouseAddressContext? {
         let addressId = address.addressId
-        let directMatches = [
-            buildingFeature(matching: address),
-            buildingFeature(matchingAddressId: addressId)
-        ].compactMap { $0 }
-
-        for feature in directMatches {
+        // Resolve the direct roof first. Eagerly resolving the fallback builds
+        // a whole-farm index even when persisted links already settle the tap.
+        let candidateIdentifiers = [
+            normalizedSelectionIdentifiers([address.buildingGersId, address.gersId]),
+            []
+        ]
+        for identifiers in candidateIdentifiers {
+            guard let feature = buildingFeature(matchingAddressId: addressId, buildingIdentifiers: identifiers) else { continue }
             let resolution = resolvedAddressResolutionForBuildingCard(feature.properties)
             let linkedIds = resolution.ids
             if linkedIds.count > 1, linkedIds.contains(addressId) {
@@ -15998,6 +16514,10 @@ struct CampaignMapView: View {
 
     private func shouldOpenAddressListFirst(for building: BuildingProperties) -> Bool {
         let building = enrichedBuildingSelection(building)
+        if UserDefaults.standard.bool(forKey: BuildingUnitLabels.cardPreferenceKey(
+            campaignId: campaignId, buildingId: building.canonicalBuildingIdentifier ?? building.id)) {
+            return true
+        }
         if resolvedAddressResolutionForBuildingCard(building).ids.count > 1 {
             return true
         }
@@ -16191,9 +16711,10 @@ struct CampaignMapView: View {
         completeMapRemoval([CampaignMapEdits.buildingItem(feature)])
     }
 
-    private func handleDeleteAll(building: BuildingProperties?, address: MapLayerManager.AddressTapResult?, parcelId: String) {
+    private func handleRemoveBuildingAndParcel(building: BuildingProperties?, address: MapLayerManager.AddressTapResult?, parcelId: String) {
+        let snapshot = editorSnapshot
         guard let feature = selectedEditableBuilding(building, address: address),
-              let parcel = editorSnapshot.parcels.first(where: {
+              let parcel = snapshot.parcels.first(where: {
                   [$0.id, $0.properties.id, $0.properties.parcelId, $0.properties.externalId].compactMap { $0?.lowercased() }.contains(parcelId.lowercased())
               }) else {
             manualShapeMessage = "Couldn't resolve the building and parcel. Nothing was removed."
@@ -16202,32 +16723,41 @@ struct CampaignMapView: View {
         completeMapRemoval([CampaignMapEdits.buildingItem(feature), CampaignMapEdits.parcelItem(parcel)])
     }
 
-    private func handleDeleteAddress(_ address: MapLayerManager.AddressTapResult) {
-        guard requireManualLinkWriteReadiness() else { return }
-        Task {
-            do {
-                let synced = try await BuildingLinkService.shared.deleteAddress(
-                    campaignId: campaignId,
-                    addressId: address.addressId
-                )
+    private func handleDeleteAddress(_ addressId: UUID) {
+        guard requireManualLinkWriteReadiness(), !pendingAddressDeletions.contains(addressId) else { return }
+        let id = addressId.uuidString.lowercased()
+        guard selectedAddress?.addressId == addressId ||
+              featuresService.compactFieldIndex(for: campaignId)?.addressFeature(id: id) != nil ||
+              editorSnapshot.addresses.contains(where: { CampaignMapEdits.addressItem($0).featureID == id }) else {
+            manualShapeMessage = "Couldn't resolve the selected address."
+            return
+        }
 
-                await MainActor.run {
-                    activeMapMoveDrag = nil
-                    removeAddressFeatureLocally(address.addressId)
-                    showLocationCard = false
-                    selectedAddress = nil
-                    selectedAddressHasBuildingGeometry = true
-                    selectedAddressIdForCard = nil
-                    if highlightedAddressId == address.addressId {
-                        layerManager?.updateAddressSelection(addressId: address.addressId.uuidString, isSelected: false)
-                        highlightedAddressId = nil
-                    }
-                    if synced { loadCampaignData(force: true) }
+        pendingAddressDeletions.insert(addressId)
+        activeMapMoveDrag = nil
+        clearHighlightedSelectionState()
+        showLocationCard = false
+        selectedBuilding = nil
+        selectedAddress = nil
+        selectedAddressHasBuildingGeometry = true
+        selectedAddressIdForCard = nil
+        selectedParcelAddressIds = nil
+        selectedParcelFeatureIds = []
+
+        Task {
+            defer { pendingAddressDeletions.remove(addressId) }
+            do {
+                try await BuildingLinkService.shared.deleteAddress(campaignId: campaignId, addressId: addressId)
+                layerManager?.removeAddressPinsImmediately([id])
+                for buildingId in Array(buildingAddressMap.keys) {
+                    buildingAddressMap[buildingId]?.removeAll { $0 == addressId }
                 }
+                if featuresService.isScopedToCampaign(campaignId) {
+                    removeAddressFeatureLocally(addressId)
+                }
+                HapticManager.success()
             } catch {
-                await MainActor.run {
-                    manualShapeMessage = error.localizedDescription
-                }
+                manualShapeMessage = error.localizedDescription
             }
         }
     }
@@ -16325,7 +16855,6 @@ struct CampaignMapView: View {
         building: BuildingProperties?
     ) {
         guard requireManualLinkWriteReadiness() else { return }
-        let deleteWhileOffline = !networkMonitor.isOnline
         guard let context = addressPickerContext(building: building, address: address) else {
             manualShapeMessage = "Couldn't resolve the selected building."
             return
@@ -16340,6 +16869,7 @@ struct CampaignMapView: View {
                 )
 
                 await MainActor.run {
+                    layerManager?.removeAddressPinsImmediately([address.addressId.uuidString.lowercased()])
                     let remainingLinkedAddressIds = applyUnitMutationResult(
                         response,
                         context: context,
@@ -16353,9 +16883,7 @@ struct CampaignMapView: View {
                             removedAddress: address
                         )
                     }
-                    manualShapeMessage = deleteWhileOffline
-                        ? "Manual unit deleted offline. It will sync when you're back online."
-                        : "Manual unit deleted."
+                    manualShapeMessage = "Unit deleted on this device. It will sync when connected."
                 }
             } catch {
                 await MainActor.run {
@@ -17242,6 +17770,7 @@ struct CampaignMapView: View {
             reason: "session_start",
             campaignId: campaignId.uuidString
         )
+        farmLiveMatchIndexStorage.interactionGate.recordInteraction()
         let uniqueTargets = deduplicatedSessionTargets(targets)
         let targetIds = uniqueTargets.map(\.id)
         guard isManualStandardQuickStart || !targetIds.isEmpty else {
@@ -17773,7 +18302,11 @@ struct CampaignMapboxMapViewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> CampaignMapboxContainerView {
         print("🧪 [MAP_DEBUG] renderer_created size=\(preferredSize)")
-        let options = MapInitOptions()
+        // Street names and property numbers must draw from local fonts rather
+        // than waiting for remote glyph requests, especially on an offline open.
+        let options = MapInitOptions(mapOptions: MapOptions(
+            glyphsRasterizationOptions: GlyphsRasterizationOptions(
+                rasterizationMode: .allGlyphsRasterizedLocally, fontFamilies: [])))
         let container = CampaignMapboxContainerView(fallbackSize: Self.resolvedMapSize(preferredSize))
         let mapView = container.installMapView(mapInitOptions: options)
         let scale = mapView.window?.screen.scale ?? UIScreen.main.scale
@@ -18654,6 +19187,7 @@ struct LocationCardView: View {
     let gersId: String
     let campaignId: UUID
     let sessionId: UUID?
+    let isTeamSession: Bool
     let farmExecutionContext: FarmExecutionContext?
     /// Campaign address ID from tapped building (used for direct lookup so card shows linked state)
     let addressId: UUID?
@@ -18666,6 +19200,7 @@ struct LocationCardView: View {
     let selectionAddressIds: [UUID]?
     /// When multiple addresses exist, which one to show as primary; nil = show list or first
     var preferredAddressId: UUID?
+    let newestDoorId: UUID?
     var buildingSource: String?
     var addressSource: String?
     var parcelId: String?
@@ -18689,7 +19224,6 @@ struct LocationCardView: View {
     var sessionTargetIdForAddress: ((UUID) -> String?)?
     var actionRowStyle: LocationCardActionRowStyle = .campaignTools
     var farmAddressHistoryPreview: LocationCardAddressHistoryPreview?
-    var showsFarmDeleteAll = false
     var allowsManualLinkActions = true
     var quickStartContactBookMode = false
     var initialActionIntent: LocationCardInitialActionIntent?
@@ -18700,9 +19234,17 @@ struct LocationCardView: View {
     let onClose: () -> Void
     /// Called after status is saved to Supabase so the map can update building color immediately
     var onStatusUpdated: ((UUID, AddressStatus) -> Void)?
+    var onOutcomeRestored: ((UUID, AddressStatus, AddressStatus) -> Void)?
     var onHomeStateUpdated: ((AddressStatusRow) -> Void)?
     var onInitialActionIntentApplied: ((UUID) -> Void)?
     var onToolsAction: ((LocationCardToolsAction) -> Void)?
+    var onAddUnit: ((String) async throws -> Void)?
+    @AppStorage private var multiUnitMode: Bool
+    @State private var showingUnitEntry = false
+    @State private var inlineUnitNumber = ""
+    @State private var inlineUnitError: String?
+    @State private var isAddingUnit = false
+    @FocusState private var inlineUnitFocused: Bool
 
     @EnvironmentObject private var entitlementsService: EntitlementsService
     @Environment(\.colorScheme) private var colorScheme
@@ -18733,7 +19275,8 @@ struct LocationCardView: View {
     @State private var showNotesBlock = false
     @State private var showDoNotKnockConfirmation = false
     @State private var showDeleteBuildingConfirmation = false
-    @State private var showDeleteAllConfirmation = false
+    @State private var showRemoveBuildingAndParcelConfirmation = false
+    @State private var pendingAddressDeletion: ResolvedAddress?
     @State private var showToolsSheet = false
     @State private var showAddressEditCard = false
     @State private var showDeleteScopeOptions = false
@@ -18761,6 +19304,21 @@ struct LocationCardView: View {
     @State private var transcribedNoteText = ""
     @State private var isTranscribing = false
     @State private var isSavingForm = false
+    struct OutcomeEdit {
+        let savedRow: AddressStatusRow
+        let savedSessionOutcome: AddressStatus
+        let restoreStatus: AddressStatus
+        let restoreNotes: String?
+        let restoreSessionOutcome: AddressStatus
+        let isRedo: Bool
+
+        var actionTitle: String { isRedo ? "Redo" : "Undo" }
+    }
+
+    private var outcomeHistory: Binding<[UUID: OutcomeEdit]>?
+    @State private var cardOutcomeEdit: OutcomeEdit?
+    @State private var pendingOutcomeEdit: OutcomeEdit?
+    @State private var showOutcomeConfirmation = false
     @State private var isPersistingStatusAction = false
     @State private var calendarMessage: String?
     @State private var didHydrateContactFields = false
@@ -18782,10 +19340,11 @@ struct LocationCardView: View {
     private let locationCardDraftStoragePrefix = "wolfgrid.location_card_draft"
     private let legacyLocationCardDraftStoragePrefix = "flyr.location_card_draft"
 
-    init(gersId: String, campaignId: UUID, sessionId: UUID? = nil, farmExecutionContext: FarmExecutionContext? = nil, addressId: UUID? = nil, addressText: String? = nil, buildingIdentifiers: [String] = [], linkedAddressIds: [UUID] = [], selectionAddressIds: [UUID]? = nil, preferredAddressId: UUID? = nil, buildingSource: String? = nil, addressSource: String? = nil, parcelId: String? = nil, campaignParcelId: String? = nil, hasParcelLink: Bool? = nil, hasBuildingGeometry: Bool = true, showsReverseGeocodeCheckmark: Bool = false, isPreparingLocation: Bool = false, addressStatuses: [UUID: AddressStatus] = [:], addressStatusRows: [UUID: AddressStatusRow] = [:], workspaceCoverage: WorkspaceCoverageSnapshot? = nil, campaignMembersByUserId: [UUID: SharedCanvassingMember] = [:], manualPinOwnerUserId: UUID? = nil, sessionTargetIdForAddress: ((UUID) -> String?)? = nil, actionRowStyle: LocationCardActionRowStyle = .campaignTools, farmAddressHistoryPreview: LocationCardAddressHistoryPreview? = nil, showsFarmDeleteAll: Bool = false, allowsManualLinkActions: Bool = true, quickStartContactBookMode: Bool = false, initialActionIntent: LocationCardInitialActionIntent? = nil, onSelectAddress: ((UUID?) -> Void)? = nil, onAddressesResolved: (([UUID]) -> Void)? = nil, onClose: @escaping () -> Void, onStatusUpdated: ((UUID, AddressStatus) -> Void)? = nil, onHomeStateUpdated: ((AddressStatusRow) -> Void)? = nil, onInitialActionIntentApplied: ((UUID) -> Void)? = nil, onToolsAction: ((LocationCardToolsAction) -> Void)? = nil, suggestionConfirmation: (() -> Void)? = nil, suggestionCanConfirm: Bool = false, suggestionIsSaving: Bool = false, suggestionError: String? = nil, chooseSuggestionAddress: (() -> Void)? = nil) {
+    init(gersId: String, campaignId: UUID, sessionId: UUID? = nil, isTeamSession: Bool = false, farmExecutionContext: FarmExecutionContext? = nil, addressId: UUID? = nil, addressText: String? = nil, buildingIdentifiers: [String] = [], linkedAddressIds: [UUID] = [], selectionAddressIds: [UUID]? = nil, preferredAddressId: UUID? = nil, newestDoorId: UUID? = nil, buildingSource: String? = nil, addressSource: String? = nil, parcelId: String? = nil, campaignParcelId: String? = nil, hasParcelLink: Bool? = nil, hasBuildingGeometry: Bool = true, showsReverseGeocodeCheckmark: Bool = false, isPreparingLocation: Bool = false, addressStatuses: [UUID: AddressStatus] = [:], addressStatusRows: [UUID: AddressStatusRow] = [:], workspaceCoverage: WorkspaceCoverageSnapshot? = nil, campaignMembersByUserId: [UUID: SharedCanvassingMember] = [:], manualPinOwnerUserId: UUID? = nil, sessionTargetIdForAddress: ((UUID) -> String?)? = nil, actionRowStyle: LocationCardActionRowStyle = .campaignTools, farmAddressHistoryPreview: LocationCardAddressHistoryPreview? = nil, allowsManualLinkActions: Bool = true, quickStartContactBookMode: Bool = false, initialActionIntent: LocationCardInitialActionIntent? = nil, onSelectAddress: ((UUID?) -> Void)? = nil, onAddressesResolved: (([UUID]) -> Void)? = nil, onClose: @escaping () -> Void, onStatusUpdated: ((UUID, AddressStatus) -> Void)? = nil, outcomeHistory: Binding<[UUID: OutcomeEdit]>? = nil, onOutcomeRestored: ((UUID, AddressStatus, AddressStatus) -> Void)? = nil, onHomeStateUpdated: ((AddressStatusRow) -> Void)? = nil, onInitialActionIntentApplied: ((UUID) -> Void)? = nil, onAddUnit: ((String) async throws -> Void)? = nil, onToolsAction: ((LocationCardToolsAction) -> Void)? = nil, suggestionConfirmation: (() -> Void)? = nil, suggestionCanConfirm: Bool = false, suggestionIsSaving: Bool = false, suggestionError: String? = nil, chooseSuggestionAddress: (() -> Void)? = nil) {
         self.gersId = gersId
         self.campaignId = campaignId
         self.sessionId = sessionId
+        self.isTeamSession = isTeamSession
         self.farmExecutionContext = farmExecutionContext
         self.addressId = addressId
         self.addressText = addressText
@@ -18793,6 +19352,7 @@ struct LocationCardView: View {
         self.linkedAddressIds = linkedAddressIds
         self.selectionAddressIds = selectionAddressIds
         self.preferredAddressId = preferredAddressId
+        self.newestDoorId = newestDoorId
         self.buildingSource = buildingSource
         self.addressSource = addressSource
         self.parcelId = parcelId
@@ -18814,7 +19374,6 @@ struct LocationCardView: View {
         self.sessionTargetIdForAddress = sessionTargetIdForAddress
         self.actionRowStyle = actionRowStyle
         self.farmAddressHistoryPreview = farmAddressHistoryPreview
-        self.showsFarmDeleteAll = showsFarmDeleteAll
         self.allowsManualLinkActions = allowsManualLinkActions
         self.quickStartContactBookMode = quickStartContactBookMode
         self.initialActionIntent = initialActionIntent
@@ -18822,9 +19381,14 @@ struct LocationCardView: View {
         self.onAddressesResolved = onAddressesResolved
         self.onClose = onClose
         self.onStatusUpdated = onStatusUpdated
+        self.outcomeHistory = outcomeHistory
+        self.onOutcomeRestored = onOutcomeRestored
         self.onHomeStateUpdated = onHomeStateUpdated
         self.onInitialActionIntentApplied = onInitialActionIntentApplied
         self.onToolsAction = onToolsAction
+        self.onAddUnit = onAddUnit
+        _multiUnitMode = AppStorage(wrappedValue: false, BuildingUnitLabels.cardPreferenceKey(
+            campaignId: campaignId.uuidString, buildingId: gersId))
         _dataService = StateObject(wrappedValue: BuildingDataService(supabase: SupabaseManager.shared.client,
             selectionAddressIds: selectionAddressIds.map { Set($0) }))
     }
@@ -18855,8 +19419,12 @@ struct LocationCardView: View {
         !gersId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var hasEditableAddressForDelete: Bool {
-        editableAddress != nil || addressId != nil
+    private var addressForQuickDelete: ResolvedAddress? {
+        guard allowsManualLinkActions, onToolsAction != nil, !isDetailAccessLocked, !showAddressList,
+              let address = editableAddress, !address.displayStreet.isEmpty,
+              let selectedId = preferredAddressId ?? addressId,
+              address.id == selectedId else { return nil }
+        return address
     }
 
     private var parcelIdentifierForDelete: String? {
@@ -18919,7 +19487,11 @@ struct LocationCardView: View {
             .filter { !$0.isEmpty }
             .joined(separator: " ")
         if combined.range(of: "[A-Za-z]", options: .regularExpression) != nil {
-            return streetOnly(from: combined)
+            let street = streetOnly(from: combined)
+            if let unit = BuildingUnitLabels.unit(in: formatted ?? ""), BuildingUnitLabels.unit(in: street) == nil {
+                return "\(street) Unit \(unit)"
+            }
+            return street
         }
 
         for value in [formatted, fallback] {
@@ -18945,7 +19517,20 @@ struct LocationCardView: View {
     }
 
     private func multiAddressRowLabel(for address: ResolvedAddress) -> String {
-        streetLineLabel(for: address)
+        if multiUnitMode, let unit = BuildingUnitLabels.unit(in: address.formatted) {
+            return "Unit \(unit)"
+        }
+        return streetLineLabel(for: address)
+    }
+
+    private var sortedLinkedAddresses: [ResolvedAddress] {
+        dataService.buildingData.addresses.sorted {
+            if $0.id != $1.id {
+                if $0.id == newestDoorId { return true }
+                if $1.id == newestDoorId { return false }
+            }
+            return multiAddressRowLabel(for: $0).localizedStandardCompare(multiAddressRowLabel(for: $1)) == .orderedAscending
+        }
     }
 
     private var preferredHeaderAddressText: String? {
@@ -18975,7 +19560,9 @@ struct LocationCardView: View {
     /// Placeholder text for the editable card header (same row as Save and X).
     private var headerPlaceholder: String {
         if let headerText = preferredHeaderAddressText {
-            return headerText.uppercased()
+            let title = multiUnitMode && preferredAddressId == nil
+                ? BuildingUnitLabels.baseAddress(headerText) : headerText
+            return title.uppercased()
         }
         if dataService.buildingData.isLoading || suppressEmptyAddressPrompt {
             return ""
@@ -19028,6 +19615,7 @@ struct LocationCardView: View {
         [
             campaignId.uuidString,
             "edits:\(cardMapEdits.geometryGeneration)",
+            multiUnitMode ? "units" : "address",
             gersId,
             addressId?.uuidString ?? "no-address",
             preferredAddressId?.uuidString ?? "no-preferred",
@@ -19089,9 +19677,6 @@ struct LocationCardView: View {
     }
 
     private var currentDisplayedHomeStatus: AddressStatus? {
-        if let scheduledStatusOverride {
-            return scheduledStatusOverride
-        }
         if let editableAddress {
             if let status = addressStatuses[editableAddress.id] {
                 return status
@@ -19172,11 +19757,11 @@ struct LocationCardView: View {
     /// Multiple addresses for this building and no unit selected → show list
     private var showAddressList: Bool {
         let addresses = dataService.buildingData.addresses
-        return addresses.count > 1 && preferredAddressId == nil
+        return (multiUnitMode || addresses.count > 1) && preferredAddressId == nil
     }
 
     private var hasMultiAddressCardContext: Bool {
-        if dataService.buildingData.addresses.count > 1 {
+        if multiUnitMode || dataService.buildingData.addresses.count > 1 {
             return true
         }
         return Set(linkedAddressIds).count > 1
@@ -19253,6 +19838,8 @@ struct LocationCardView: View {
     private var cardContentViews: some View {
         if isPreparingLocation, suggestionCanConfirm, let addressText {
             universalCardContent(displayAddress: addressText, address: nil)
+        } else if multiUnitMode && preferredAddressId == nil {
+            multipleAddressesListView
         } else if dataService.buildingData.isLoading {
             if let fallbackAddress = fallbackResolvedAddress {
                 optimisticallyLinkedContent(address: fallbackAddress)
@@ -19291,68 +19878,155 @@ struct LocationCardView: View {
         }
     }
 
+    private func openInlineUnitEntry() {
+        guard allowsManualLinkActions, !isDetailAccessLocked, onAddUnit != nil else { return }
+        showingUnitEntry = true
+        showAddressEditCard = true
+        showDeleteScopeOptions = false
+    }
+
+    private var inlineUnitEntry: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if showingUnitEntry {
+                HStack {
+                    TextField("Unit number", text: $inlineUnitNumber)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .focused($inlineUnitFocused)
+                        .onAppear { inlineUnitFocused = true }
+                        .submitLabel(.done)
+                        .onSubmit { saveInlineUnit() }
+                        .accessibilityIdentifier("condo.unitNumber")
+                    Button(action: saveInlineUnit) {
+                        if isAddingUnit { ProgressView() }
+                        else { Text("Add").fontWeight(.semibold) }
+                    }
+                    .disabled(isAddingUnit || inlineUnitNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("condo.saveUnit")
+                }
+                .padding(12)
+                .background(cardFieldBackground, in: RoundedRectangle(cornerRadius: 8))
+                .disabled(isAddingUnit || !allowsManualLinkActions)
+            } else {
+                Button {
+                    showingUnitEntry = true
+                } label: {
+                    Label("Add unit", systemImage: "plus.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                }
+                .disabled(!allowsManualLinkActions)
+                .accessibilityIdentifier("condo.addUnit")
+            }
+            if let inlineUnitError {
+                Text(inlineUnitError).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func saveInlineUnit() {
+        guard !isAddingUnit, allowsManualLinkActions, let onAddUnit else { return }
+        let number = inlineUnitNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !number.isEmpty else { return }
+        isAddingUnit = true
+        inlineUnitError = nil
+        Task { @MainActor in
+            do {
+                try await onAddUnit(number)
+                inlineUnitNumber = ""
+                inlineUnitFocused = false
+                showingUnitEntry = false
+            } catch {
+                inlineUnitError = error.localizedDescription
+            }
+            isAddingUnit = false
+        }
+    }
+
     /// List of addresses for this building; tap one to select
     @ViewBuilder
     private var multipleAddressesListView: some View {
-        let addresses = dataService.buildingData.addresses
+        let addresses = sortedLinkedAddresses
+        let baseAddress = multiUnitMode ? addresses.first {
+            BuildingUnitLabels.unit(in: $0.formatted) == nil &&
+                BuildingDataService.isSameBuildingStreet(streetLineLabel(for: $0), preferredHeaderAddressText)
+        } : nil
+        let rows = addresses.filter { $0.id != baseAddress?.id }
+        let unitCount = rows.filter { BuildingUnitLabels.unit(in: $0.formatted) != nil }.count
         VStack(alignment: .leading, spacing: 12) {
             if shouldShowAddBuildingShapeAction {
                 addBuildingShapePrompt
             }
 
-            Text("\(addresses.count) addresses")
+            if multiUnitMode, onAddUnit != nil {
+                inlineUnitEntry
+            }
+
+            Text(multiUnitMode ? (unitCount == 1 ? "1 unit" : "\(unitCount) units")
+                : (rows.count == 1 ? "1 address" : "\(rows.count) addresses"))
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(cardText)
-            ForEach(addresses) { addr in
-                let addrStatus = multiAddressDisplayStatus(for: addr)
-                let rowColors = multiAddressRowColors(for: addrStatus)
-                let statusIcon = multiAddressRowStatusIcon(for: addrStatus)
-                HStack(spacing: 10) {
-                    Button {
-                        handleToolsAction(.removeUnitAddress(addr.id, gersId))
-                    } label: {
-                        Image(systemName: "minus.circle.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundColor(.red)
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Remove \(multiAddressRowLabel(for: addr))")
-
-                    Button {
-                        onSelectAddress?(addr.id)
-                    } label: {
-                        HStack {
-                            Text(multiAddressRowLabel(for: addr))
-                                .font(.system(size: 14))
-                                .foregroundColor(rowColors.foreground)
-                            Spacer()
-                            if let statusIcon {
-                                Image(systemName: statusIcon.name)
-                                    .font(.system(size: statusIcon.size, weight: statusIcon.weight))
-                                    .foregroundColor(statusIcon.color)
-                            } else {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundColor(cardPlaceholder)
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(rows) { addr in
+                        let addrStatus = multiAddressDisplayStatus(for: addr)
+                        let rowColors = multiAddressRowColors(for: addrStatus)
+                        let statusIcon = multiAddressRowStatusIcon(for: addrStatus)
+                        HStack(spacing: 10) {
+                            Button {
+                                handleToolsAction(.removeUnitAddress(addr.id, gersId))
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .foregroundColor(.red)
+                                    .frame(width: 28, height: 28)
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove \(multiAddressRowLabel(for: addr))")
+
+                            Button {
+                                onSelectAddress?(addr.id)
+                            } label: {
+                                HStack {
+                                    Text(multiAddressRowLabel(for: addr))
+                                        .font(.system(size: 14))
+                                        .foregroundColor(rowColors.foreground)
+                                    Spacer()
+                                    if let statusIcon {
+                                        Image(systemName: statusIcon.name)
+                                            .font(.system(size: statusIcon.size, weight: statusIcon.weight))
+                                            .foregroundColor(statusIcon.color)
+                                    } else {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(cardPlaceholder)
+                                    }
+                                }
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 12)
+                                .background(rowColors.background)
+                                .cornerRadius(8)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .padding(.vertical, 10)
-                        .padding(.horizontal, 12)
-                        .background(rowColors.background)
-                        .cornerRadius(8)
                     }
-                    .buttonStyle(.plain)
                 }
+            }
+            .frame(maxHeight: rows.count > 3 ? 220 : CGFloat(rows.count) * 52)
+
+            if let baseAddress {
+                Button("Building record") { onSelectAddress?(baseAddress.id) }
+                    .font(.system(size: 14, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .foregroundColor(cardPlaceholder)
             }
 
             Button {
-                handleToolsAction(.addUnit)
+                handleToolsAction(.addAddress)
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 18, weight: .semibold))
-                    Text("Add address")
+                    Text(multiUnitMode ? "Link existing address" : "Add address")
                         .font(.system(size: 14, weight: .semibold))
                     Spacer()
                 }
@@ -19384,7 +20058,7 @@ struct LocationCardView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "chevron.left")
-                        Text("Back to multi-address card")
+                        Text(multiUnitMode ? "Back to units" : "Back to multi-address card")
                             .font(.system(size: 14))
                     }
                     .foregroundColor(cardPlaceholder)
@@ -19467,6 +20141,12 @@ struct LocationCardView: View {
         .fullScreenCover(isPresented: $showLeadScreen) {
             leadScreen
         }
+        .alert("\(pendingOutcomeEdit?.actionTitle ?? "Undo") shared outcome?", isPresented: $showOutcomeConfirmation, presenting: pendingOutcomeEdit) { edit in
+            Button(edit.actionTitle, role: .destructive) { restoreOutcome(edit) }
+            Button("Cancel", role: .cancel) { }
+        } message: { edit in
+            Text("This restores \(edit.restoreStatus.displayName) for everyone on the campaign.")
+        }
         .animation(.spring(response: 0.24, dampingFraction: 0.9), value: showToolsSheet)
         .animation(.spring(response: 0.24, dampingFraction: 0.9), value: showAddressEditCard)
     }
@@ -19499,7 +20179,8 @@ struct LocationCardView: View {
                     addressTextHint: addressText,
                     buildingIdentifiers: buildingIdentifiers,
                     linkedAddressIds: linkedAddressIds,
-                    remoteRefreshPolicy: .backgroundIfStale
+                    remoteRefreshPolicy: .backgroundIfStale,
+                    includesCachedBuildingUnits: multiUnitMode
                 )
                 trace.end(status: "complete", fields: [
                     "buildingDataLoading": dataService.buildingData.isLoading,
@@ -19642,15 +20323,26 @@ struct LocationCardView: View {
             } message: {
                 Text("This removes the building from this campaign. Linked addresses, contacts, and visits are preserved. Undo is available in Map Tools.")
             }
-            .alert("Delete all?", isPresented: $showDeleteAllConfirmation) {
+            .alert("Delete this address?", isPresented: Binding(
+                get: { pendingAddressDeletion != nil },
+                set: { if !$0 { pendingAddressDeletion = nil } }
+            ), presenting: pendingAddressDeletion) { address in
                 Button("Cancel", role: .cancel) {}
-                Button("Delete All", role: .destructive) {
+                Button("Delete Address", role: .destructive) {
+                    handleToolsAction(.deleteAddress(address.id))
+                }
+            } message: { address in
+                Text("Delete \(address.displayFull) from this campaign?")
+            }
+            .alert("Remove building and parcel?", isPresented: $showRemoveBuildingAndParcelConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button("Remove", role: .destructive) {
                     if let parcelIdentifier = parcelIdentifierForDelete {
-                        handleToolsAction(.deleteAll(parcelIdentifier))
+                        handleToolsAction(.removeBuildingAndParcel(parcelIdentifier))
                     }
                 }
             } message: {
-                Text("This removes the building and parcel from this campaign. Linked addresses, contacts, and visits are preserved. Undo is available in Map Tools.")
+                Text("This removes the building and parcel from the map. Their address pins, contacts, and visits are preserved. You can undo this in Map Tools.")
             }
             .alert("Tools", isPresented: .init(get: { toolMessage != nil }, set: { if !$0 { toolMessage = nil } })) {
                 Button("OK", role: .cancel) { toolMessage = nil }
@@ -19851,19 +20543,64 @@ struct LocationCardView: View {
     }
 
     private var standardLocationCardView: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            cardHeader
-            if suggestionConfirmation != nil, suggestionError != nil || !suggestionCanConfirm {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(suggestionError ?? (suggestionIsSaving ? "Saving address…" : "Finding address…"))
-                        .font(.subheadline).foregroundStyle(suggestionError == nil ? .secondary : Color.red)
-                    Button("Choose another address") { chooseSuggestionAddress?() }
+        Group {
+            if let confirm = suggestionConfirmation, suggestionCanConfirm, let addressText {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Confirm address")
+                                .font(.headline)
+                                .accessibilityAddTraits(.isHeader)
+                            Text(addressText)
+                                .font(.subheadline)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .foregroundStyle(cardText)
+
+                        Spacer(minLength: 0)
+
+                        HStack(spacing: 8) {
+                            Button(action: onClose) {
+                                Image(systemName: "xmark")
+                                    .frame(width: 44, height: 44)
+                                    .background(cardFieldBackground, in: Circle())
+                            }
+                            .foregroundStyle(cardText)
+                            .accessibilityLabel("Cancel address confirmation")
+
+                            Button(action: confirm) {
+                                Image(systemName: "checkmark")
+                                    .frame(width: 44, height: 44)
+                                    .background(Color.red, in: Circle())
+                            }
+                            .foregroundStyle(.white)
+                            .accessibilityLabel(suggestionError == nil ? "Confirm address" : "Retry saving address")
+                        }
+                        .font(.body.weight(.semibold))
+                        .buttonStyle(.plain)
                         .disabled(suggestionIsSaving)
+                        .opacity(suggestionIsSaving ? 0.5 : 1)
+                    }
+
+                    if let suggestionError {
+                        Text(suggestionError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
                 }
-                .padding(.horizontal, 16).padding(.bottom, 16)
+                .padding(16)
             } else {
-                cardContentBody
-                    .disabled(isPreparingLocation)
+                VStack(alignment: .leading, spacing: 0) {
+                    cardHeader
+                    if suggestionConfirmation != nil {
+                        Button("Choose another address") { chooseSuggestionAddress?() }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 16)
+                    } else {
+                        cardContentBody
+                            .disabled(isPreparingLocation)
+                    }
+                }
             }
         }
         .background(cardBackground)
@@ -19878,9 +20615,13 @@ struct LocationCardView: View {
                     .foregroundColor(.white)
                     .padding(.top, 18)
 
-                attachedToolsMenuButton(shouldShowAddBuildingShapeAction ? "Add Building" : (canDeleteBuilding ? "Add Unit" : "Add House")) {
+                attachedToolsMenuButton(shouldShowAddBuildingShapeAction ? "Add Building" : (hasBuildingGeometry && canDeleteBuilding ? "Add Units" : "Add House")) {
                     showToolsSheet = false
-                    handleToolsAction(shouldShowAddBuildingShapeAction ? .addBuildingShape : (canDeleteBuilding ? .addUnit : .addHouse))
+                    if hasBuildingGeometry && canDeleteBuilding && !shouldShowAddBuildingShapeAction {
+                        openInlineUnitEntry()
+                    } else {
+                        handleToolsAction(shouldShowAddBuildingShapeAction ? .addBuildingShape : .addHouse)
+                    }
                 }
 
                 if editableAddress != nil {
@@ -19906,9 +20647,18 @@ struct LocationCardView: View {
                         }
                     }
 
-                    attachedToolsMenuButton(canDeleteBuilding ? "Delete Unit" : "Delete Address", isDestructive: true) {
-                        showToolsSheet = false
-                        handleToolsAction(canDeleteBuilding ? .deleteUnit : .deleteAddress)
+                    if let address = editableAddress {
+                        attachedToolsMenuButton("Hide Pin") {
+                            showToolsSheet = false
+                            handleToolsAction(.hideAddressPin(address.id))
+                        }
+                    }
+
+                    if let address = addressForQuickDelete {
+                        attachedToolsMenuButton("Delete Address", isDestructive: true) {
+                            showToolsSheet = false
+                            pendingAddressDeletion = address
+                        }
                     }
                 }
 
@@ -19988,6 +20738,8 @@ struct LocationCardView: View {
                     Button {
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.9)) {
                             showAddressEditCard = false
+                            showingUnitEntry = false
+                            inlineUnitFocused = false
                         }
                     } label: {
                         Image(systemName: "xmark")
@@ -20001,34 +20753,60 @@ struct LocationCardView: View {
                     .accessibilityLabel("Close address editor")
                 }
 
+                if showingUnitEntry {
+                    inlineUnitEntry
+                }
+
                 addressEditHomesList
 
-                if editableAddress != nil {
-                    addressEditActionButton("Do Not Knock", icon: "hand.raised.fill", tint: cardText) {
-                        showDoNotKnockConfirmation = true
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    addressEditActionButton("Manual", icon: "square.and.pencil", tint: addressEditDestructiveColor) {
-                        addressEditAction(.addManualAddress)
-                    }
-                    addressEditActionButton("Add Building", icon: "building.2.fill", tint: addressEditBuildingColor) {
-                        addressEditAction(.addBuildingShape)
-                    }
-                    addressEditActionButton("Delete", icon: "trash", tint: addressEditDestructiveColor) {
-                        withAnimation(.spring(response: 0.22, dampingFraction: 0.9)) {
-                            showDeleteScopeOptions.toggle()
+                if !showingUnitEntry {
+                    HStack(spacing: 8) {
+                        addressEditActionButton("Add Address", icon: "mappin.circle", tint: addressEditDestructiveColor) {
+                            addressEditAction(.addAddress)
+                        }
+                        if hasBuildingGeometry && canDeleteBuilding && onAddUnit != nil {
+                            addressEditActionButton("Add Units", icon: "square.stack.3d.up", tint: addressEditBuildingColor) {
+                                openInlineUnitEntry()
+                            }
                         }
                     }
-                }
+                    .disabled(!allowsManualLinkActions)
 
-                if showDeleteScopeOptions {
-                    addressEditDeleteOptions
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    HStack(spacing: 8) {
+                        addressEditActionButton("Manual", icon: "square.and.pencil", tint: addressEditDestructiveColor) {
+                            addressEditAction(.addManualAddress)
+                        }
+                        if shouldShowAddBuildingShapeAction {
+                            addressEditActionButton("Add Building", icon: "building.2.fill", tint: addressEditBuildingColor) {
+                                addressEditAction(.addBuildingShape)
+                            }
+                        } else {
+                            addressEditActionButton("Do Not Knock", icon: "hand.raised.fill", tint: cardText) {
+                                showDoNotKnockConfirmation = true
+                            }
+                            .disabled(editableAddress == nil)
+                            .opacity(editableAddress == nil ? 0.45 : 1)
+                        }
+                        if let address = editableAddress {
+                            addressEditActionButton("Hide Pin", icon: "eye.slash", tint: cardText) {
+                                addressEditAction(.hideAddressPin(address.id))
+                            }
+                        }
+                        addressEditActionButton("Remove Map Items", icon: "square.dashed", tint: addressEditDestructiveColor) {
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.9)) {
+                                showDeleteScopeOptions.toggle()
+                            }
+                        }
+                    }
+
+                    if showDeleteScopeOptions {
+                        addressEditDeleteOptions
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
                 }
             }
             .padding(14)
+            .disabled(isAddingUnit)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -20050,7 +20828,7 @@ struct LocationCardView: View {
 
     @ViewBuilder
     private var addressEditHomesList: some View {
-        let addresses = dataService.buildingData.addresses
+        let addresses = sortedLinkedAddresses
         if addresses.isEmpty, editableAddress == nil {
             VStack(spacing: 8) {
                 Text("Link a nearby home, use GPS reverse geocode, or write a manual address.")
@@ -20061,15 +20839,24 @@ struct LocationCardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(cardFieldBackground)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                addressEditNearbyHomeRow
             }
         } else {
             VStack(spacing: 8) {
                 let displayAddresses: [ResolvedAddress] = addresses.isEmpty ? editableAddress.map { [$0] } ?? [] : addresses
-                ForEach(displayAddresses) { address in
-                    addressEditHomeRow(address)
+                if displayAddresses.count > 3 {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(displayAddresses) { address in
+                                addressEditHomeRow(address)
+                            }
+                        }
+                    }
+                    .frame(height: 220)
+                } else {
+                    ForEach(displayAddresses) { address in
+                        addressEditHomeRow(address)
+                    }
                 }
-                addressEditNearbyHomeRow
             }
         }
     }
@@ -20116,41 +20903,27 @@ struct LocationCardView: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Remove \(multiAddressRowLabel(for: address))")
+            .accessibilityLabel("Unlink \(multiAddressRowLabel(for: address))")
+
+            if allowsManualLinkActions, onToolsAction != nil, !isDetailAccessLocked {
+                deleteAddressButton(address)
+            }
         }
     }
 
-    private var addressEditNearbyHomeRow: some View {
-        Button {
-            addressEditAction(.addUnit)
+    private func deleteAddressButton(_ address: ResolvedAddress) -> some View {
+        Button(role: .destructive) {
+            pendingAddressDeletion = address
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "list.bullet.rectangle")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(addressEditDestructiveColor)
-                    .frame(width: 34, height: 34)
-                    .background(Color.red.opacity(0.16))
-                    .clipShape(Circle())
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Nearby")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(cardText)
-                    Text("Add another home to building")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(cardSecondaryText)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(cardSecondaryText)
-            }
-            .padding(10)
-            .background(Color.red.opacity(0.12))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Image(systemName: "trash")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(addressEditDestructiveColor)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Add nearby home")
+        .disabled(isSavingForm || isPersistingStatusAction)
+        .accessibilityLabel("Delete \(multiAddressRowLabel(for: address))")
     }
 
     private func addressEditActionButton(
@@ -20178,17 +20951,14 @@ struct LocationCardView: View {
     @ViewBuilder
     private var addressEditDeleteOptions: some View {
         VStack(spacing: 8) {
-            if showsFarmDeleteAll && canDeleteBuilding && hasEditableAddressForDelete && canDeleteParcel {
+            if canDeleteBuilding && canDeleteParcel {
                 Button {
-                    showDeleteAllConfirmation = true
+                    showRemoveBuildingAndParcelConfirmation = true
                 } label: {
-                    addressEditDeleteOptionLabel("Delete All", icon: "trash.circle")
+                    addressEditDeleteOptionLabel("Building & Parcel", icon: "square.dashed")
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Delete all: parcel, building and linked addresses")
-            }
-            if hasEditableAddressForDelete {
-                addressEditDeleteOptionButton("Address", icon: "mappin.slash", action: .deleteAddress)
+                .accessibilityLabel("Remove building and parcel")
             }
 
             if let parcelIdentifier = parcelIdentifierForDelete {
@@ -20318,13 +21088,24 @@ struct LocationCardView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 8)
-            if let confirm = suggestionConfirmation, suggestionError != nil {
-                Button(action: confirm) {
-                    if suggestionIsSaving { ProgressView() }
-                    else { Image(systemName: "checkmark.circle.fill").font(.system(size: 28)).foregroundStyle(.green) }
+            if let edit = availableOutcomeEdit {
+                Button {
+                    if isTeamSession {
+                        pendingOutcomeEdit = edit
+                        showOutcomeConfirmation = true
+                    } else {
+                        restoreOutcome(edit)
+                    }
+                } label: {
+                    Image(systemName: edit.isRedo ? "arrow.uturn.forward" : "arrow.uturn.backward")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(cardText)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .disabled(!suggestionCanConfirm || suggestionIsSaving)
-                .accessibilityLabel("Confirm address")
+                .disabled(isPersistingStatusAction || isSavingForm)
+                .accessibilityLabel("\(edit.actionTitle) last outcome")
+                .accessibilityHint("Restores \(edit.restoreStatus.displayName)")
             }
             Button {
                 focusedInputField = nil
@@ -20626,7 +21407,7 @@ struct LocationCardView: View {
                 guard let id = businessCardContactID else { throw BusinessCardAPI.failure("Enter and save contact details first") }
                 await OfflineSyncCoordinator.shared.syncPendingChanges()
                 return id
-            }, directText: true, onTextSent: {
+            }, recipientName: firstName, directText: true, onTextSent: {
                 Task { @MainActor in
                     guard let address = editableAddress else { return }
                     isReturningToMap = true
@@ -21330,7 +22111,7 @@ struct LocationCardView: View {
                     }
                 }
 
-                if let currentHomeUpdatedByLabel {
+                if isTeamSession, let currentHomeUpdatedByLabel {
                     Text("Last hit by \(currentHomeUpdatedByLabel)")
                         .font(.system(size: 12))
                         .foregroundColor(cardPlaceholder)
@@ -21829,14 +22610,98 @@ struct LocationCardView: View {
         }
     }
 
+    private func setOutcomeEdit(_ edit: OutcomeEdit?, for addressId: UUID) {
+        if let outcomeHistory {
+            outcomeHistory.wrappedValue[addressId] = edit
+        } else {
+            cardOutcomeEdit = edit
+        }
+    }
+
+    private var availableOutcomeEdit: OutcomeEdit? {
+        guard !isPreparingLocation, !isDetailAccessLocked, !showAddressList,
+              suggestionConfirmation == nil,
+              let addressId = editableAddress?.id,
+              let edit = outcomeHistory?.wrappedValue[addressId] ?? cardOutcomeEdit,
+              edit.savedRow.addressId == addressId,
+              edit.savedRow.campaignId == campaignId,
+              sessionId == edit.savedRow.lastSessionId else { return nil }
+
+        if let row = currentHomeStateRow,
+           row.revision >= edit.savedRow.revision,
+           row.lastClientMutationId != edit.savedRow.lastClientMutationId {
+            return nil
+        }
+        return edit
+    }
+
+    private func restoreOutcome(_ edit: OutcomeEdit) {
+        guard !isPersistingStatusAction, !isSavingForm,
+              let mutationId = edit.savedRow.lastClientMutationId,
+              availableOutcomeEdit?.savedRow.lastClientMutationId == mutationId else { return }
+
+        let addressId = edit.savedRow.addressId
+        let targetId = sessionTargetIdForAddress?(addressId)
+        let restoredCredit = edit.restoreSessionOutcome
+        let restoredEventStatus = edit.restoreStatus.countsAsSessionConversation == restoredCredit.countsAsSessionConversation
+            ? edit.restoreStatus
+            : restoredCredit
+        let sessionEvent: SessionEventType? = if sessionId != nil, targetId != nil {
+            restoredCredit.countsAsSessionDoor
+                ? SessionEventType.recordedVisitEventType(for: restoredEventStatus) ?? .completedManual
+                : .completionUndone
+        } else {
+            nil
+        }
+
+        isPersistingStatusAction = true
+        Task { @MainActor in
+            defer { isPersistingStatusAction = false }
+            do {
+                let row = try await VisitsAPI.shared.updateStatus(
+                    addressId: addressId, campaignId: campaignId, status: edit.restoreStatus,
+                    notes: edit.savedRow.notes ?? edit.restoreNotes, sessionId: sessionId, sessionTargetId: sessionEvent == nil ? nil : targetId,
+                    sessionEventType: sessionEvent, farmExecutionContext: farmExecutionContext,
+                    undoingMutationId: mutationId
+                )
+                if let row {
+                    setOutcomeEdit(OutcomeEdit(
+                        savedRow: row, savedSessionOutcome: restoredCredit,
+                        restoreStatus: edit.savedRow.status, restoreNotes: edit.savedRow.notes,
+                        restoreSessionOutcome: edit.savedSessionOutcome, isRedo: !edit.isRedo
+                    ), for: addressId)
+                }
+                dataService.clearCacheEntry(gersId: gersId, campaignId: campaignId)
+                dataService.clearCacheEntry(addressId: addressId, campaignId: campaignId)
+                if let onOutcomeRestored, sessionId != nil {
+                    onOutcomeRestored(addressId, edit.restoreStatus, restoredCredit)
+                } else {
+                    onStatusUpdated?(addressId, edit.restoreStatus)
+                }
+                if let row { onHomeStateUpdated?(row) }
+            } catch {
+                let failure = error as NSError
+                if failure.domain == "OfflineStatus", failure.code == 3 {
+                    setOutcomeEdit(nil, for: addressId)
+                    contactSaveError = "This home has a newer outcome. \(edit.actionTitle) is no longer available."
+                } else {
+                    contactSaveError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     private func logVisitStatus(_ address: ResolvedAddress, status: AddressStatus) async throws {
         let actionTrace = PerfTrace.begin("home_status", "local_action", fields: ["address": address.id.uuidString, "status": status.rawValue])
         let previousStatus = displayedStatus(for: address) ?? .untouched
+        let previousNotes = addressStatusRows[address.id]?.notes
+        let previousSessionOutcome = sessionId == nil
+            ? AddressStatus.untouched
+            : SessionManager.shared.trackedOutcome(for: address.id)
         let sessionTargetId = sessionTargetIdForAddress?(address.id)
         let shouldLogSessionCompletion = sessionId != nil &&
             sessionTargetId != nil &&
-            status != .none &&
-            status != .untouched
+            status.countsAsSessionDoor
 
         let overlayTrace = PerfTrace.begin("home_status", "optimistic_map_update")
         await MainActor.run {
@@ -21850,30 +22715,39 @@ struct LocationCardView: View {
                 campaignId: campaignId,
                 status: status,
                 notes: notesText.isEmpty ? nil : notesText,
-                sessionId: shouldLogSessionCompletion ? sessionId : nil,
+                sessionId: sessionId,
                 sessionTargetId: shouldLogSessionCompletion ? sessionTargetId : nil,
                 sessionEventType: shouldLogSessionCompletion ? SessionEventType.recordedVisitEventType(for: status) : nil,
-                location: shouldLogSessionCompletion ? SessionManager.shared.currentLocation : nil
+                location: shouldLogSessionCompletion ? SessionManager.shared.currentLocation : nil,
+                farmExecutionContext: farmExecutionContext
             )
-            if let farmExecutionContext, !shouldLogSessionCompletion {
-                await VisitsAPI.shared.recordFarmAddressOutcome(
-                    context: farmExecutionContext,
-                    addressId: address.id,
-                    status: status,
-                    notes: notesText.isEmpty ? nil : notesText
-                )
-            }
             dataService.clearCacheEntry(gersId: gersId, campaignId: campaignId)
             await MainActor.run {
                 if let updatedRow {
                     onHomeStateUpdated?(updatedRow)
+                    let savedCredit = sessionId == nil
+                        ? AddressStatus.untouched
+                        : SessionManager.shared.trackedOutcome(for: address.id)
+                    if previousStatus.persistedRPCValue != status.persistedRPCValue || previousSessionOutcome != savedCredit {
+                        setOutcomeEdit(OutcomeEdit(
+                            savedRow: updatedRow, savedSessionOutcome: savedCredit,
+                            restoreStatus: previousStatus, restoreNotes: previousNotes,
+                            restoreSessionOutcome: previousSessionOutcome, isRedo: false
+                        ), for: address.id)
+                    } else {
+                        setOutcomeEdit(nil, for: address.id)
+                    }
                 }
             }
             actionTrace.end(status: "saved_locally")
         } catch {
             actionTrace.end(status: "failed")
             await MainActor.run {
-                onStatusUpdated?(address.id, previousStatus)
+                if let onOutcomeRestored, sessionId != nil {
+                    onOutcomeRestored(address.id, previousStatus, previousSessionOutcome)
+                } else {
+                    onStatusUpdated?(address.id, previousStatus)
+                }
             }
             throw error
         }
@@ -21947,6 +22821,7 @@ struct LocationCardView: View {
                         notes: ""
                     )
                     await MainActor.run {
+                        setOutcomeEdit(nil, for: address.id)
                         clearLocationCardFormForReset()
                     }
                     dataService.clearCacheEntry(gersId: gersId, campaignId: campaignId)
@@ -21969,7 +22844,9 @@ struct LocationCardView: View {
                 }
             }
             return
-        case .addHouse, .addBuildingShape, .addUnit, .attemptUnlinked, .addManualAddress, .reverseGeocodeAddress, .removeUnit, .removeUnitAddress, .deleteUnit, .deleteAddress, .deleteParcel, .deleteBuilding, .deleteWholeRow, .deleteAll:
+        case .hideAddressPin:
+            break
+        case .addHouse, .addBuildingShape, .addAddress, .attemptUnlinked, .addManualAddress, .reverseGeocodeAddress, .removeUnit, .removeUnitAddress, .deleteAddress, .deleteParcel, .deleteBuilding, .deleteWholeRow, .removeBuildingAndParcel:
             guard allowsManualLinkActions else {
                 toolMessage = "Map linking is still finishing. Try again when the campaign is ready."
                 return
@@ -21989,8 +22866,8 @@ struct LocationCardView: View {
             toolMessage = "Add House mode is ready. Tap the map to place or move the cylinder, then continue."
         case .addBuildingShape:
             toolMessage = "Add Building Shape requires the parent map view."
-        case .addUnit:
-            toolMessage = "Add Unit requires the parent map view to choose a nearby address."
+        case .addAddress:
+            toolMessage = "Add Address requires the parent map view to choose a nearby address."
         case .attemptUnlinked:
             toolMessage = "Attempted requires the parent map view to resolve this home first."
         case .addManualAddress:
@@ -22003,8 +22880,8 @@ struct LocationCardView: View {
             toolMessage = "Remove Unit requires the parent map view to update the row."
         case .removeUnitAddress:
             toolMessage = "Remove Unit requires the parent map view to update the row."
-        case .deleteUnit:
-            toolMessage = "Delete Unit requires the parent map view to update the row."
+        case .hideAddressPin:
+            toolMessage = "Open Map Tools to hide this pin."
         case .deleteAddress:
             toolMessage = "Delete Address requires the parent map view to coordinate the refresh."
         case .deleteParcel:
@@ -22013,8 +22890,8 @@ struct LocationCardView: View {
             toolMessage = "Delete Building requires the parent map view to coordinate the refresh."
         case .deleteWholeRow:
             toolMessage = "Delete Whole Row requires the parent map view to coordinate the refresh."
-        case .deleteAll:
-            toolMessage = "Delete All requires the parent map view to coordinate the refresh."
+        case .removeBuildingAndParcel:
+            toolMessage = "Removing the building and parcel requires the parent map view."
         }
     }
 
@@ -22664,8 +23541,10 @@ private struct BuildingAddressPickerSheet: View {
         .task {
             if candidates.isEmpty {
                 async let nearby: Void = loadCandidates()
-                async let reverse: Void = loadReverseGeocodeCandidate(userInitiated: false)
-                _ = await (nearby, reverse)
+                if context.stackedAddressIds == nil {
+                    await loadReverseGeocodeCandidate(userInitiated: false)
+                }
+                await nearby
             }
         }
         .alert("Couldn't choose address", isPresented: Binding(
@@ -22680,7 +23559,7 @@ private struct BuildingAddressPickerSheet: View {
 
     private var pickerHeader: some View {
         ZStack {
-            Text("Choose Address")
+            Text(context.stackedAddressIds == nil ? "Choose Address" : "Add Address")
                 .font(.system(size: 20, weight: .bold))
                 .foregroundColor(cardText)
                 .lineLimit(1)
@@ -23094,6 +23973,7 @@ private struct BuildingAddressPickerSheet: View {
         var seenReverseAddressKeys = Set<String>()
         let deduped = input.filter { candidate in
             guard !BuildingDataService.isPendingAddressText(candidate.displayAddress),
+                  context.stackedAddressIds?.contains(candidate.id) != true,
                   seen.insert(candidate.id).inserted else { return false }
             guard candidate.isReverseGeocode,
                   let identity = UnlinkedHomeAddressResolver.normalizedAddressIdentity(
@@ -23205,7 +24085,7 @@ private struct BuildingAddressPickerSheet: View {
         linkingCandidateId = candidate.id
         Task {
             do {
-                let candidateToLink = candidate.isReverseGeocode
+                let candidateToLink = candidate.isReverseGeocode && context.parcelId != nil
                     ? (exactExistingCandidateMatchingReverseGeocode(
                         in: candidates
                     ) ?? candidate)
@@ -23225,10 +24105,27 @@ private struct BuildingAddressPickerSheet: View {
     }
 }
 
+private enum ManualAddressPlacementError: LocalizedError {
+    case ambiguousAddress
+    case occupiedBuilding
+    case mapLoading
+
+    var errorDescription: String? {
+        switch self {
+        case .ambiguousAddress: "More than one saved address matches. Add the unit or postal code to identify the address to move."
+        case .occupiedBuilding: "This building already has an address. Edit the existing address from its location card."
+        case .mapLoading: "Map linking is still finishing. Try again when the map is ready."
+        }
+    }
+}
+
 private struct ManualAddressCreationSheet: View {
     let campaignId: String
     let draft: PendingManualAddressDraft
     let onSaved: (ManualAddressCreateResponse, CLLocationCoordinate2D, Bool) -> Void
+    let findSavedAddress: (ManualAddressCreateInput) throws -> AddressFeature?
+    let moveSavedAddress: (AddressFeature) throws -> MapLayerManager.AddressTapResult
+    let onMoved: (MapLayerManager.AddressTapResult) -> Void
     let onCancelled: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -23241,6 +24138,9 @@ private struct ManualAddressCreationSheet: View {
     @State private var contactNotes = ""
     @State private var isSaving = false
     @State private var errorMessage: String?
+    @State private var addressToMove: AddressFeature?
+    @State private var showMoveConfirmation = false
+    @State private var finishAfterContactAlert: (() -> Void)?
     @State private var showContactFailureAlert = false
     @State private var contactFailureTitle = "Address saved"
     @State private var contactFailureDetail = ""
@@ -23251,11 +24151,17 @@ private struct ManualAddressCreationSheet: View {
         campaignId: String,
         draft: PendingManualAddressDraft,
         onSaved: @escaping (ManualAddressCreateResponse, CLLocationCoordinate2D, Bool) -> Void,
+        findSavedAddress: @escaping (ManualAddressCreateInput) throws -> AddressFeature?,
+        moveSavedAddress: @escaping (AddressFeature) throws -> MapLayerManager.AddressTapResult,
+        onMoved: @escaping (MapLayerManager.AddressTapResult) -> Void,
         onCancelled: @escaping () -> Void
     ) {
         self.campaignId = campaignId
         self.draft = draft
         self.onSaved = onSaved
+        self.findSavedAddress = findSavedAddress
+        self.moveSavedAddress = moveSavedAddress
+        self.onMoved = onMoved
         self.onCancelled = onCancelled
         _effectiveCoordinate = State(initialValue: draft.coordinate)
         _shouldCreateBuilding = State(initialValue: draft.shouldCreateBuilding)
@@ -23272,7 +24178,9 @@ private struct ManualAddressCreationSheet: View {
                     AddressSearchField(
                         auto: addressAuto,
                         onPick: { suggestion in
-                            if !draft.isParcelPlacement { effectiveCoordinate = suggestion.coordinate }
+                            if !draft.isParcelPlacement && draft.stackedAddressContext == nil {
+                                effectiveCoordinate = suggestion.coordinate
+                            }
                             selectedAddressSuggestion = suggestion
                         },
                         onSubmitQuery: { query in
@@ -23301,7 +24209,9 @@ private struct ManualAddressCreationSheet: View {
                         .lineLimit(3...6)
                 }
             }
-            .navigationTitle("Add House")
+            .disabled(isSaving)
+            .interactiveDismissDisabled(isSaving)
+            .navigationTitle(draft.stackedAddressContext == nil ? "Add House" : "Add Address")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -23309,6 +24219,7 @@ private struct ManualAddressCreationSheet: View {
                         onCancelled()
                         dismiss()
                     }
+                    .disabled(isSaving)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(isSaving ? "Saving..." : "Save") {
@@ -23323,14 +24234,25 @@ private struct ManualAddressCreationSheet: View {
             .onChange(of: draft.id) { _, _ in
                 applyDraft()
             }
-            .alert("Couldn't create address", isPresented: .init(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+            .alert("Couldn't save address", isPresented: .init(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("OK", role: .cancel) { errorMessage = nil }
             } message: {
                 if let errorMessage { Text(errorMessage) }
             }
+            .alert(draft.stackedAddressContext == nil ? "Move saved address?" : "Link saved address?",
+                   isPresented: $showMoveConfirmation, presenting: addressToMove) { feature in
+                Button(draft.stackedAddressContext == nil ? "Move Address" : "Link Address") { move(feature) }
+                Button("Cancel", role: .cancel) {}
+            } message: { feature in
+                let address = feature.properties.formatted ?? trimmedAddressQuery
+                Text(draft.stackedAddressContext == nil
+                     ? "Move \(address) to the selected spot? Its history and contacts will stay with it."
+                     : "Add \(address) to this building? Its history and contacts will stay with it.")
+            }
             .alert(contactFailureTitle, isPresented: $showContactFailureAlert) {
                 Button("OK", role: .cancel) {
-                    showContactFailureAlert = false
+                    finishAfterContactAlert?()
+                    finishAfterContactAlert = nil
                     dismiss()
                 }
             } message: {
@@ -23340,7 +24262,7 @@ private struct ManualAddressCreationSheet: View {
     }
 
     private func centerOnSubmittedQuery(_ query: String) async {
-        guard !draft.isParcelPlacement else { return }
+        guard !draft.isParcelPlacement, draft.stackedAddressContext == nil else { return }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard networkMonitor.isOnline else {
@@ -23362,124 +24284,119 @@ private struct ManualAddressCreationSheet: View {
     }
 
     private func save() {
-        guard !isSaving else { return }
-        let trimmedFormatted = trimmedAddressQuery
-        guard !trimmedFormatted.isEmpty else { return }
+        guard !isSaving, !trimmedAddressQuery.isEmpty else { return }
+        let formatted = trimmedAddressQuery
+        let isOriginal = formatted == draft.prefilledAddressText
+        let suggestion = selectedAddressSuggestion.flatMap { suggestion in
+            let selectedText = [suggestion.title, suggestion.subtitle].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+            return formatted == selectedText ? suggestion : nil
+        }
+        let streetLine = (suggestion?.title ?? formatted).components(separatedBy: ",").first
+        let parsedStreet = Self.parseStreetNumberAndName(from: streetLine)
+        let coordinate = effectiveCoordinate
+        let addBuilding = shouldCreateBuilding && draft.linkedBuildingId == nil
+        let input = ManualAddressCreateInput(
+            coordinate: coordinate,
+            formatted: formatted,
+            houseNumber: (isOriginal ? draft.houseNumber : nil) ?? parsedStreet.houseNumber,
+            streetName: (isOriginal ? draft.streetName : nil) ?? parsedStreet.streetName,
+            locality: isOriginal ? draft.locality : nil,
+            region: isOriginal ? draft.region : nil,
+            postalCode: isOriginal ? draft.postalCode : nil,
+            country: isOriginal ? draft.country : nil,
+            buildingId: draft.linkedBuildingId,
+            addressProvenance: draft.isParcelPlacement || isOriginal ? draft.addressProvenance : nil,
+            userConfirmed: true,
+            parcelId: draft.parcelId,
+            campaignParcelId: draft.campaignParcelId,
+            hasParcelLink: draft.hasParcelLink
+        )
+        do {
+            if (draft.isLiveFarmPlacement || draft.stackedAddressContext != nil),
+               let existing = try findSavedAddress(input) {
+                addressToMove = existing
+                showMoveConfirmation = true
+                return
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
 
         isSaving = true
         Task {
             do {
-                let parsedStreet = Self.parseStreetNumberAndName(
-                    from: selectedAddressSuggestion?.title ?? trimmedFormatted
-                )
-                let isUsingOriginalDraftText =
-                    trimmedFormatted == (draft.prefilledAddressText ?? "")
-                if draft.isLiveFarmPlacement {
-                    let saved = MapFeaturesService.shared.addresses(for: campaignId)?.features ?? []
-                    let duplicate = saved.contains { feature in
-                        UnlinkedHomeAddressResolver.addressesMatch(
-                            reverseHouseNumber: parsedStreet.houseNumber, reverseStreetName: parsedStreet.streetName,
-                            reversePostalCode: draft.postalCode, reverseFormatted: trimmedFormatted,
-                            candidateHouseNumber: feature.properties.houseNumber, candidateStreetName: feature.properties.streetName,
-                            candidatePostalCode: feature.properties.postalCode, candidateFormatted: feature.properties.formatted)
-                    }
-                    if duplicate {
-                        throw NSError(domain: "FarmAddress", code: 409, userInfo: [NSLocalizedDescriptionKey:
-                            "This address is already on your map. Cancel and choose the saved address instead."])
-                    }
-                }
                 let response = try await BuildingLinkService.shared.createManualAddress(
-                    campaignId: campaignId,
-                    input: ManualAddressCreateInput(
-                        coordinate: effectiveCoordinate,
-                        formatted: trimmedFormatted,
-                        houseNumber: isUsingOriginalDraftText ? (draft.houseNumber ?? parsedStreet.houseNumber) : parsedStreet.houseNumber,
-                        streetName: isUsingOriginalDraftText ? (draft.streetName ?? parsedStreet.streetName) : parsedStreet.streetName,
-                        locality: isUsingOriginalDraftText ? draft.locality : nil,
-                        region: isUsingOriginalDraftText ? draft.region : nil,
-                        postalCode: isUsingOriginalDraftText ? draft.postalCode : nil,
-                        country: isUsingOriginalDraftText ? draft.country : nil,
-                        buildingId: draft.linkedBuildingId,
-                        addressProvenance: draft.isParcelPlacement ? draft.addressProvenance : (isUsingOriginalDraftText ? draft.addressProvenance : nil),
-                        userConfirmed: true,
-                        parcelId: draft.parcelId,
-                        campaignParcelId: draft.campaignParcelId,
-                        hasParcelLink: draft.hasParcelLink
-                    ),
-                    addressId: draft.id
+                    campaignId: campaignId, input: input, addressId: draft.id,
+                    syncBehavior: draft.stackedAddressContext == nil ? .waitForRemoteWhenOnline : .enqueueAndReturnLocal
                 )
-
-                let name = contactFullName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !name.isEmpty {
-                    guard let userId = AuthManager.shared.user?.id else {
-                        await MainActor.run {
-                            isSaving = false
-                            contactFailureTitle = "Contact not saved"
-                            contactFailureDetail = "You must be signed in to add a contact."
-                            onSaved(response, effectiveCoordinate, shouldCreateBuilding && draft.linkedBuildingId == nil)
-                            showContactFailureAlert = true
-                        }
-                        return
-                    }
-                    let campaignUUID = UUID(uuidString: campaignId)
-                    let savedFormatted = response.address.formatted?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let addressLine = (savedFormatted.flatMap { $0.isEmpty ? nil : $0 }) ?? trimmedFormatted
-                    let trimmedPhone = contactPhone.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let trimmedEmail = contactEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let trimmedNotes = contactNotes.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let gersForContact: String? = {
-                        let a = response.address.gersId?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let a, !a.isEmpty { return a }
-                        let b = response.address.buildingGersId?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let b, !b.isEmpty { return b }
-                        return nil
-                    }()
-                    let contact = Contact(
-                        fullName: name,
-                        phone: trimmedPhone.isEmpty ? nil : trimmedPhone,
-                        email: trimmedEmail.isEmpty ? nil : trimmedEmail,
-                        address: addressLine,
-                        campaignId: campaignUUID,
-                        gersId: gersForContact,
-                        addressId: response.address.id,
-                        status: .new,
-                        notes: trimmedNotes.isEmpty ? nil : trimmedNotes
-                    )
-                    do {
-                        _ = try await ContactsService.shared.addContact(
-                            contact,
-                            userID: userId,
-                            workspaceId: WorkspaceContext.shared.workspaceId,
-                            addressId: response.address.id
-                        )
-                        await MainActor.run {
-                            isSaving = false
-                            onSaved(response, effectiveCoordinate, shouldCreateBuilding && draft.linkedBuildingId == nil)
-                            dismiss()
-                        }
-                    } catch {
-                        await MainActor.run {
-                            isSaving = false
-                            contactFailureTitle = "Address saved"
-                            contactFailureDetail = "Could not add contact: \(error.localizedDescription)"
-                            onSaved(response, effectiveCoordinate, shouldCreateBuilding && draft.linkedBuildingId == nil)
-                            showContactFailureAlert = true
-                        }
-                    }
-                } else {
-                    await MainActor.run {
-                        isSaving = false
-                        onSaved(response, effectiveCoordinate, shouldCreateBuilding && draft.linkedBuildingId == nil)
-                        dismiss()
-                    }
+                let savedText = response.address.formatted?.trimmingCharacters(in: .whitespacesAndNewlines)
+                await finishSave(addressId: response.address.id,
+                                 formatted: savedText.flatMap { $0.isEmpty ? nil : $0 } ?? formatted,
+                                 gersId: response.address.gersId, buildingId: response.address.buildingGersId,
+                                 title: "Address saved") {
+                    onSaved(response, coordinate, addBuilding)
                 }
             } catch {
-                await MainActor.run {
-                    isSaving = false
-                    errorMessage = error.localizedDescription
-                }
+                isSaving = false
+                errorMessage = error.localizedDescription
             }
         }
+    }
+
+    private func move(_ feature: AddressFeature) {
+        guard !isSaving else { return }
+        addressToMove = nil
+        isSaving = true
+        do {
+            let address = try moveSavedAddress(feature)
+            Task {
+                await finishSave(addressId: address.addressId, formatted: address.formatted,
+                                 gersId: address.gersId, buildingId: address.buildingGersId,
+                                 title: draft.stackedAddressContext == nil ? "Address moved" : "Address linked") {
+                    onMoved(address)
+                }
+            }
+        } catch {
+            isSaving = false
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func finishSave(addressId: UUID, formatted: String, gersId: String?, buildingId: String?,
+                            title: String, onFinish: @escaping () -> Void) async {
+        do {
+            try await saveContact(addressId: addressId, formatted: formatted, gersId: gersId, buildingId: buildingId)
+            onFinish()
+            dismiss()
+        } catch {
+            contactFailureTitle = title
+            contactFailureDetail = "Could not add contact: \(error.localizedDescription)"
+            finishAfterContactAlert = onFinish
+            showContactFailureAlert = true
+        }
+    }
+
+    private func saveContact(addressId: UUID, formatted: String, gersId: String?, buildingId: String?) async throws {
+        let name = contactFullName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        guard let userId = AuthManager.shared.user?.id else {
+            throw NSError(domain: "ManualAddressContact", code: 401,
+                          userInfo: [NSLocalizedDescriptionKey: "Sign in to add a contact."])
+        }
+        func nonEmpty(_ text: String?) -> String? {
+            let value = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let contact = Contact(
+            fullName: name, phone: nonEmpty(contactPhone), email: nonEmpty(contactEmail),
+            address: formatted, campaignId: UUID(uuidString: campaignId),
+            gersId: nonEmpty(gersId) ?? nonEmpty(buildingId), addressId: addressId,
+            status: .new, notes: nonEmpty(contactNotes)
+        )
+        _ = try await ContactsService.shared.addContact(
+            contact, userID: userId, workspaceId: WorkspaceContext.shared.workspaceId, addressId: addressId
+        )
     }
 
     private func applyDraft() {
@@ -24078,19 +24995,19 @@ private extension FarmTouchType {
 private struct PreSessionGoalSheet: View {
     @Environment(\.dismiss) private var dismiss
     let mode: SessionMode
-    @Binding var goalType: GoalType
-    @Binding var goalAmount: Int
     let maxCountGoal: Int
+    let onSave: (SessionMode, GoalType, Int) -> Void
+    private let savedHomeGoalAmount: Int
     @State private var draftGoalType: GoalType
     @State private var draftGoalAmount: Double
 
-    init(mode: SessionMode, goalType: Binding<GoalType>, goalAmount: Binding<Int>, maxCountGoal: Int) {
+    init(mode: SessionMode, goalType: GoalType, goalAmount: Int, maxCountGoal: Int, onSave: @escaping (SessionMode, GoalType, Int) -> Void) {
         self.mode = mode
-        self._goalType = goalType
-        self._goalAmount = goalAmount
         self.maxCountGoal = maxCountGoal
-        _draftGoalType = State(initialValue: goalType.wrappedValue)
-        _draftGoalAmount = State(initialValue: Double(goalAmount.wrappedValue))
+        self.onSave = onSave
+        savedHomeGoalAmount = goalType == .knocks ? goalAmount : 0
+        _draftGoalType = State(initialValue: goalType)
+        _draftGoalAmount = State(initialValue: Double(goalAmount))
     }
 
     private var availableGoalTypes: [GoalType] {
@@ -24104,7 +25021,8 @@ private struct PreSessionGoalSheet: View {
     private var amountRange: ClosedRange<Double> {
         let selectedGoal = normalizedDraftGoalType
         let minAmount = Double(selectedGoal.minimumAmount(for: mode))
-        let maxAmount = Double(selectedGoal.maximumAmount(for: mode, targetCount: maxCountGoal))
+        let targetCount = selectedGoal == .knocks ? max(maxCountGoal, savedHomeGoalAmount) : maxCountGoal
+        let maxAmount = Double(selectedGoal.maximumAmount(for: mode, targetCount: targetCount))
         return minAmount...max(minAmount, maxAmount)
     }
 
@@ -24119,11 +25037,7 @@ private struct PreSessionGoalSheet: View {
     }
 
     private var normalizedDraftGoalAmount: Int {
-        normalizedDraftGoalType.normalizedAmount(
-            Int(draftGoalAmount.rounded()),
-            for: mode,
-            targetCount: maxCountGoal
-        )
+        Int(min(max(amountRange.lowerBound, draftGoalAmount.rounded()), amountRange.upperBound))
     }
 
     private var goalSummaryText: String {
@@ -24132,11 +25046,7 @@ private struct PreSessionGoalSheet: View {
 
     private func selectGoalType(_ newValue: GoalType) {
         draftGoalType = newValue
-        draftGoalAmount = Double(newValue.normalizedAmount(
-            Int(draftGoalAmount.rounded()),
-            for: mode,
-            targetCount: maxCountGoal
-        ))
+        draftGoalAmount = Double(normalizedDraftGoalAmount)
     }
 
     var body: some View {
@@ -24201,7 +25111,7 @@ private struct PreSessionGoalSheet: View {
                                 Stepper(
                                     value: Binding(
                                         get: { normalizedDraftGoalAmount },
-                                        set: { draftGoalAmount = Double(normalizedDraftGoalType.normalizedAmount($0, for: mode, targetCount: maxCountGoal)) }
+                                        set: { draftGoalAmount = Double($0) }
                                     ),
                                     in: Int(amountRange.lowerBound)...Int(amountRange.upperBound),
                                     step: Int(amountStep)
@@ -24234,8 +25144,7 @@ private struct PreSessionGoalSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Save") {
-                        goalType = normalizedDraftGoalType
-                        goalAmount = normalizedDraftGoalAmount
+                        onSave(mode, normalizedDraftGoalType, normalizedDraftGoalAmount)
                         dismiss()
                     }
                 }

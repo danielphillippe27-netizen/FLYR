@@ -4,29 +4,9 @@ private struct SessionRouteAssignmentDetailSheetItem: Identifiable {
     let id: UUID
 }
 
-private struct SessionActionCardStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let fill: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(fill)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-                    }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: configuration.isPressed)
-    }
-}
-
 struct SessionStartView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var entitlementsService: EntitlementsService
     @EnvironmentObject private var uiState: AppUIState
     @ObservedObject private var workspaceContext = WorkspaceContext.shared
 
@@ -52,10 +32,8 @@ struct SessionStartView: View {
     /// Campaign chosen to open directly in map.
     @State private var mapCampaign: CampaignV2?
     @State private var showCampaignMap: Bool = false
-    @State private var showQuickCampaign: Bool = false
     @State private var showFarms: Bool = false
     @State private var showNetworkingSession: Bool = false
-    @State private var showPaywall: Bool = false
     @State private var showJoinSessionCodeSheet: Bool = false
 
     @State private var routeDetailAssignmentSheetItem: SessionRouteAssignmentDetailSheetItem?
@@ -86,17 +64,11 @@ struct SessionStartView: View {
             .navigationDestination(isPresented: $showCampaignMap) {
                 campaignMapDestination
             }
-            .navigationDestination(isPresented: $showQuickCampaign) {
-                QuickStartMapView()
-            }
             .navigationDestination(isPresented: $showFarms) {
                 FarmsView()
             }
             .navigationDestination(isPresented: $showNetworkingSession) {
                 NetworkingSessionView()
-            }
-            .sheet(isPresented: $showPaywall) {
-                PaywallView()
             }
             .sheet(isPresented: $showJoinSessionCodeSheet) {
                 JoinSessionCodeSheet()
@@ -123,19 +95,6 @@ struct SessionStartView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 sessionActionButtons
-                Button {
-                    HapticManager.light()
-                    PerfTrace.event("farm_list", "navigation_tap")
-                    showFarms = true
-                } label: {
-                    Label("Farms", systemImage: "leaf")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
-                }
-                .buttonStyle(SessionActionCardStyle(fill: Color(red: 0.06, green: 0.43, blue: 0.28)))
-                .foregroundStyle(.white)
-                .padding(.horizontal)
                 campaignList
                 Spacer()
             }
@@ -165,21 +124,24 @@ struct SessionStartView: View {
     // MARK: - Campaign List
 
     private var sessionActionButtons: some View {
-        HStack(spacing: 12) {
-            quickActionButton(
-                title: "Quick Start",
-                systemImage: "bolt.fill",
-                fill: Color(red: 0.88, green: 0.66, blue: 0.08)
+        let layout = dynamicTypeSize >= .xxxLarge
+            ? AnyLayout(VStackLayout(spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 12))
+
+        return layout {
+            SessionQuickActionButton(
+                title: "Farms",
+                systemImage: "leaf",
+                fill: Color(red: 0.80, green: 0.96, blue: 0.83),
+                foreground: .black,
+                showsIconCircle: true
             ) {
                 HapticManager.light()
-                if entitlementsService.canUsePro {
-                    showQuickCampaign = true
-                } else {
-                    showPaywall = true
-                }
+                PerfTrace.event("farm_list", "navigation_tap")
+                showFarms = true
             }
 
-            quickActionButton(
+            SessionQuickActionButton(
                 title: "Networking",
                 systemImage: "person.badge.plus",
                 fill: Color(red: 0.10, green: 0.36, blue: 0.72)
@@ -188,7 +150,7 @@ struct SessionStartView: View {
                 showNetworkingSession = true
             }
 
-            quickActionButton(
+            SessionQuickActionButton(
                 title: "Join Session",
                 systemImage: "person.2.fill",
                 fill: Color(red: 0.06, green: 0.43, blue: 0.28)
@@ -200,39 +162,6 @@ struct SessionStartView: View {
         .padding(.horizontal)
         .padding(.top, 8)
         .padding(.bottom, 8)
-    }
-
-    private func quickActionButton(
-        title: String,
-        systemImage: String,
-        fill: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(spacing: 9) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 20, weight: .semibold))
-                    .frame(width: 40, height: 40)
-                    .background {
-                        Circle()
-                            .fill(.white.opacity(0.10))
-                            .overlay {
-                                Circle().strokeBorder(.white.opacity(0.16), lineWidth: 1)
-                            }
-                    }
-                    .accessibilityHidden(true)
-
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.85)
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity, minHeight: 96)
-        }
-        .buttonStyle(SessionActionCardStyle(fill: fill))
     }
 
     private var campaignList: some View {
@@ -425,15 +354,15 @@ struct SessionStartView: View {
     // MARK: - Helpers
 
     // Include navigation in the task identity: stop scheduling speculative work
-    // as soon as a map opens, while the selected map reuses any in-flight fetch.
+    // as soon as another screen opens, while the selected map reuses any in-flight fetch.
     private var visibleMapPrefetchKey: String {
         let ids = campaigns.prefix(maxVisibleCampaignItems).map { $0.id.uuidString }.joined(separator: ",")
-        return "\(workspaceContext.workspaceId?.uuidString ?? "none")|\(showCampaignMap)|\(showQuickCampaign)|\(showNetworkingSession)|\(ids)"
+        return "\(workspaceContext.workspaceId?.uuidString ?? "none")|\(showCampaignMap)|\(showFarms)|\(showNetworkingSession)|\(ids)"
     }
 
     @MainActor
     private func prefetchVisibleCampaignMaps() async {
-        guard !showCampaignMap, !showQuickCampaign, !showNetworkingSession else { return }
+        guard !showCampaignMap, !showFarms, !showNetworkingSession else { return }
         let ids = campaigns.prefix(maxVisibleCampaignItems).map { $0.id.uuidString }
         // A small rolling window avoids flooding the connection with all campaigns.
         await withTaskGroup(of: Void.self) { group in

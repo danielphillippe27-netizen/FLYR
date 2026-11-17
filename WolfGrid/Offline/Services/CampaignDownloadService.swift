@@ -256,6 +256,12 @@ final class CampaignDownloadService: ObservableObject {
         pollIntervalSeconds: TimeInterval = 0.75
     ) async -> Bool {
         await prefetchIfNeeded(campaignId: campaignId)
+        // Prefetch already verifies the persisted package. Do not repeat all
+        // disk and tile checks before starting an already-ready session.
+        if states[campaignId]?.isAvailableOffline == true,
+           readiness[campaignId]?.isVerified == true {
+            return true
+        }
         if !NetworkMonitor.shared.isOnline {
             await refreshState(campaignId: campaignId)
             return states[campaignId]?.isAvailableOffline == true &&
@@ -266,6 +272,33 @@ final class CampaignDownloadService: ObservableObject {
             timeoutSeconds: timeoutSeconds,
             pollIntervalSeconds: pollIntervalSeconds
         )
+    }
+
+    func prepareFarmSession(campaignId: String) async -> Bool {
+        // Check the on-device package before requesting anything from the server.
+        do {
+            return try await FieldConnection.within { @MainActor [self] in
+                if await campaignRepository.getDownloadState(campaignId: campaignId)?.isAvailableOffline == true,
+                   await computeReadiness(campaignId: campaignId).isVerified {
+                    return true
+                }
+                guard !Task.isCancelled, NetworkMonitor.shared.isOnline else { return false }
+
+                // The download can continue after the Start button stops waiting.
+                Task { await prefetchIfNeeded(campaignId: campaignId) }
+                while !Task.isCancelled && NetworkMonitor.shared.isOnline {
+                    try await Task.sleep(for: .milliseconds(250))
+                    if isVerifiedDownload(campaignId: campaignId) { return true }
+                }
+                return false
+            }
+        } catch {
+            return false
+        }
+    }
+
+    private func isVerifiedDownload(campaignId: String) -> Bool {
+        states[campaignId]?.isAvailableOffline == true && readiness[campaignId]?.isVerified == true
     }
 
     func waitUntilAvailableOffline(
@@ -486,7 +519,10 @@ final class CampaignDownloadService: ObservableObject {
         }
 
         let previousState = await campaignRepository.getDownloadState(campaignId: campaignId)
-        activeDownloads.insert(campaignId)
+        guard activeDownloads.insert(campaignId).inserted else {
+            trace.end(status: "already_downloading")
+            return
+        }
         defer { activeDownloads.remove(campaignId) }
 
         let startedAt = Date()

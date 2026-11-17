@@ -3,6 +3,49 @@ import CryptoKit
 @testable import WolfGrid
 
 final class CanonicalOfflinePackageTests: XCTestCase {
+    func testWarmCompactIndexInvalidatesForReplacedFilesAndKeepsAccountScope() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let geometry = Data("WGP1".utf8) + Data(repeating: 0, count: 4)
+        let geometryURL = directory.appendingPathComponent("geometry.wgp")
+        try geometry.write(to: geometryURL)
+        let digest = SHA256.hash(data: geometry).map { String(format: "%02x", $0) }.joined()
+        let pack = CanonicalCampaignTiles.GeometryPack(url: "https://example.invalid/geometry", sha256: digest,
+            byteLength: geometry.count, count: 0)
+        let tiles = CanonicalCampaignTiles(geometryRevision: String(repeating: "a", count: 64),
+            tileURLTemplate: "https://example.invalid/{z}/{x}/{y}", archiveURL: "https://example.invalid/archive",
+            sha256: String(repeating: "b", count: 64), byteLength: 128, bounds: [0, 0, 1, 1], layers: [:], geometryPack: pack)
+        let campaign = UUID().uuidString
+        var object: [String: Any] = ["schema": "tiles-v3", "campaign_id": campaign,
+            "asset_signature": "asset-one", "canonical_signature": "canonical", "source_version": "v1",
+            "tiles": try JSONSerialization.jsonObject(with: JSONEncoder().encode(tiles)),
+            "records": ["buildings": [], "addresses": [], "parcels": []], "links": [],
+            "building_units": [], "road_records": []]
+        let root = directory.appendingPathComponent("metadata")
+        let store = CanonicalCompactCampaignStore(root: root)
+        let first = try await store.save(data: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+            campaignId: campaign, userId: "user", workspaceId: "workspace", geometryURL: geometryURL)
+        let warm = try await store.load(campaignId: campaign, userId: "user", workspaceId: "workspace", geometryURL: geometryURL)
+        XCTAssertTrue(first === warm)
+        let otherAccount = try await store.load(campaignId: campaign, userId: "other-user", workspaceId: "workspace", geometryURL: geometryURL)
+        XCTAssertNil(otherAccount)
+        let metadataURL = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root,
+            includingPropertiesForKeys: nil).first)
+        let oldDate = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: metadataURL.path)[.modificationDate] as? Date)
+        object["asset_signature"] = "asset-two"
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: metadataURL, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: metadataURL.path)
+        let replacement = try await store.load(campaignId: campaign, userId: "user", workspaceId: "workspace", geometryURL: geometryURL)
+        XCTAssertEqual(replacement?.campaign.assetSignature, "asset-two")
+        XCTAssertFalse(first === replacement)
+        try Data(repeating: 0, count: geometry.count).write(to: geometryURL, options: .atomic)
+        do {
+            _ = try await store.load(campaignId: campaign, userId: "user", workspaceId: "workspace", geometryURL: geometryURL)
+            XCTFail("A warm index must still reject a replaced corrupt geometry file")
+        } catch { }
+    }
+
     func testIncrementalAddressOverlayPreservesOtherPinsAndGeometryScope() throws {
         func address(_ id: UUID, longitude: Double) throws -> AddressFeature {
             let object: [String: Any] = ["type": "Feature", "id": id.uuidString,

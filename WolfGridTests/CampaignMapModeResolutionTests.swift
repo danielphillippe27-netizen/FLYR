@@ -3,7 +3,7 @@ import XCTest
 
 final class CampaignMapModeResolutionTests: XCTestCase {
     @MainActor
-    func test2DManualPinsRemainModelsBeside3DBuildingsWithoutPromotingRegularAddresses() throws {
+    func testManualPinsUseRoundGeometryAndPreserveStatus() throws {
         let manualID = UUID().uuidString.lowercased()
         let regularID = UUID().uuidString.lowercased()
         for status in ["no_answer", "talked", "hot_lead", "future_seller", "appointment"] {
@@ -21,7 +21,7 @@ final class CampaignMapModeResolutionTests: XCTestCase {
             let features = try XCTUnwrap(json["features"] as? [[String: Any]])
             let manual = try XCTUnwrap(features.first { $0["id"] as? String == manualID })
             let properties = try XCTUnwrap(manual["properties"] as? [String: Any])
-            XCTAssertEqual((manual["geometry"] as? [String: Any])?["type"] as? String, "Point")
+            XCTAssertEqual((manual["geometry"] as? [String: Any])?["type"] as? String, "Polygon")
             XCTAssertEqual(properties["feature_type"] as? String, "manual_pin")
             XCTAssertEqual(properties["status"] as? String, status)
             XCTAssertEqual(properties["id"] as? String, manualID)
@@ -173,7 +173,7 @@ final class CampaignMapModeResolutionTests: XCTestCase {
     @MainActor
     func testManualPinsKeepIdentityLocationAndStatusIn3DSource() throws {
         let id = UUID().uuidString
-        for provenance in ["manual_pin", "field_manual_pin"] {
+        for provenance in ["manual_pin", "field_manual_pin", "manual", "mapbox_reverse_geocode", "client_reverse_geocode"] {
             let input: [String: Any] = [
                 "type": "FeatureCollection",
                 "features": [[
@@ -188,22 +188,21 @@ final class CampaignMapModeResolutionTests: XCTestCase {
             let features = try XCTUnwrap(collection["features"] as? [[String: Any]])
             XCTAssertEqual(features.count, 1)
             let feature = try XCTUnwrap(features.first)
-            XCTAssertEqual(feature["id"] as? String, id)
+            XCTAssertEqual(feature["id"] as? String, id.lowercased())
             let geometry = try XCTUnwrap(feature["geometry"] as? [String: Any])
-            XCTAssertEqual(geometry["type"] as? String, "Point")
-            XCTAssertEqual(geometry["coordinates"] as? [Double], [-79.38, 43.65])
+            XCTAssertEqual(geometry["type"] as? String, "Polygon")
+            let ring = try XCTUnwrap((geometry["coordinates"] as? [[[Double]]])?.first)
+            let vertices = ring.dropLast()
+            XCTAssertEqual(vertices.map { $0[0] }.reduce(0, +) / Double(vertices.count), -79.38, accuracy: 0.000001)
+            XCTAssertEqual(vertices.map { $0[1] }.reduce(0, +) / Double(vertices.count), 43.65, accuracy: 0.000001)
             let properties = try XCTUnwrap(feature["properties"] as? [String: Any])
             XCTAssertEqual(properties["status"] as? String, "talked")
-            XCTAssertEqual(properties["feature_type"] as? String, "manual_pin")
+            XCTAssertEqual(properties["source"] as? String, provenance)
         }
     }
 
-    func testPinHeightUsesSameReferenceAsHouseHeight() {
-        XCTAssertEqual(MapLayerManager.manualPinRenderedHeight, 3.64, accuracy: 0.0001)
-        XCTAssertEqual(
-            MapLayerManager.manualPinRenderedHeight / (MapLayerManager.defaultBuildingExtrusionHeight * 0.6),
-            7.0 / 6.0, accuracy: 0.0001
-        )
+    func testManualMarkerUsesStandardRoundHeight() {
+        XCTAssertEqual(MapLayerManager.manualPinRenderedHeight, 5.5, accuracy: 0.0001)
     }
 
     @MainActor
@@ -228,7 +227,7 @@ final class CampaignMapModeResolutionTests: XCTestCase {
         let feature = try XCTUnwrap(features.first)
         let properties = try XCTUnwrap(feature["properties"] as? [String: Any])
         XCTAssertEqual(properties["house_number_label"] as? String, "128")
-        XCTAssertEqual(try XCTUnwrap(properties["label_z_offset"] as? Double), 3.68, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(properties["label_z_offset"] as? Double), 5.54, accuracy: 0.0001)
         let geometry = try XCTUnwrap(feature["geometry"] as? [String: Any])
         XCTAssertEqual(geometry["coordinates"] as? [Double], [-79.38, 43.65])
     }
@@ -306,6 +305,11 @@ final class CampaignMapModeResolutionTests: XCTestCase {
             addresses: [address], buildings: roofs, orderedAddressIdsByBuilding: [:]))
         let label = try properties(MapLayerManager.buildAddressNumberLabelPointGeoJSON(
             addresses: [address], buildings: roofs, orderedAddressIdsByBuilding: [:]))
+        let rendered = try properties(MapLayerManager.convertAddressPointsToCirclePolygons(
+            MapLayerManager.smartAddressMarkerPointCollection(addresses: [address], buildings: roofs,
+                orderedAddressIdsByBuilding: [:])))
+        XCTAssertEqual(try XCTUnwrap(rendered["height"] as? Double), 9.05, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(rendered["min_height"] as? Double), 3.55, accuracy: 0.0001)
         let translation = try XCTUnwrap(marker["manual_pin_translation"] as? [Double])
         XCTAssertEqual(translation[0], 0)
         XCTAssertEqual(translation[1], 0)

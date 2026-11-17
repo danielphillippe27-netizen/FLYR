@@ -225,7 +225,7 @@ async function main() {
     assert.equal(links.length, 0);
   });
 
-  await test('proximity does not claim the same single-unit building twice', () => {
+  await test('proximity leaves competing claims on a single-unit building unresolved', () => {
     const buildings = prepareBuildingsFromRows([
       {
         id: 'single-unit',
@@ -242,7 +242,7 @@ async function main() {
       buildings,
     });
 
-    assert.deepEqual(links.map((link) => link.address_id), ['first']);
+    assert.deepEqual(links, []);
   });
 
   await test('proximity allows repeated links to known multi-unit buildings', () => {
@@ -264,6 +264,39 @@ async function main() {
     });
 
     assert.deepEqual(links.map((link) => link.address_id), ['first', 'second']);
+  });
+
+  await test('an offset address uses proximity only when campaign parcels are absent', () => {
+    const params = {
+      campaignId,
+      addresses: [pointAddress('offset', -111.90060, 33.50005)],
+      buildings: prepareBuildingsFromRows([{
+        id: 'nearby-home',
+        geom: rectangle('home', -111.90050, 33.50000, -111.90040, 33.50010).geometry,
+      }]),
+    };
+
+    assert.equal(buildAutoBuildingLinksFromPreparedRows(params)[0]?.match_type, 'nearest_building_15m');
+    assert.deepEqual(buildAutoBuildingLinksFromPreparedRows({
+      ...params,
+      parcels: [{ geometry: rectangle('other-parcel', -111.899, 33.500, -111.898, 33.501).geometry }],
+    }), []);
+  });
+
+  await test('a nearby pin cannot claim a single home before its contained address', () => {
+    const links = buildAutoBuildingLinksFromPreparedRows({
+      campaignId,
+      addresses: [
+        pointAddress('offset', -111.90060, 33.50005),
+        pointAddress('inside', -111.90045, 33.50005),
+      ],
+      buildings: prepareBuildingsFromRows([{
+        id: 'home',
+        geom: rectangle('home', -111.90050, 33.50000, -111.90040, 33.50010).geometry,
+      }]),
+    });
+
+    assert.deepEqual(links.map((link) => link.address_id), ['inside']);
   });
 
   await test('parcel address links persist smallest containing parcel evidence', () => {

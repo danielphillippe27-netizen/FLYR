@@ -28,7 +28,6 @@ struct FarmMapView: View {
     @State private var addressStatuses: [UUID: AddressStatus] = [:]
     @State private var resolvedAddressIdsByBuilding: [String: [UUID]] = [:]
     @State private var deletedAddressIds: Set<UUID> = []
-    @State private var deletedBuildingIds: Set<String> = []
     @State private var hasRenderedBuildings = false
     @State private var showRenderPendingOverlay = false
     @State private var buildingRenderCheckTask: Task<Void, Never>?
@@ -76,22 +75,6 @@ struct FarmMapView: View {
         }
     }
 
-    private var visibleBuildingFeatures: [BuildingFeature] {
-        viewModel.buildingFeatures.filter { feature in
-            let candidates = feature.properties.buildingIdentifierCandidates.compactMap(normalizedBuildingId)
-            return candidates.allSatisfy { !deletedBuildingIds.contains($0) }
-        }
-    }
-
-    private var visibleBuildingsData: Data? {
-        guard let data = viewModel.buildingsData else { return nil }
-        guard deletedBuildingIds.isEmpty else {
-            let filtered = BuildingFeatureCollection(type: "FeatureCollection", features: visibleBuildingFeatures)
-            return try? JSONEncoder().encode(filtered)
-        }
-        return data
-    }
-
     var body: some View {
         farmMapContent
             .task {
@@ -113,7 +96,6 @@ struct FarmMapView: View {
             }
             .onChange(of: addresses.map(\.id)) { _, _ in
                 deletedAddressIds = []
-                deletedBuildingIds = []
                 viewModel.updateAddresses(addresses)
             }
             .onDisappear {
@@ -123,7 +105,7 @@ struct FarmMapView: View {
             .onReceive(sessionManager.$currentLocation.compactMap { $0 }) { location in
                 evaluateAddressHistoryProximity(location: location)
             }
-            .alert("Couldn't Delete Building", isPresented: .init(
+            .alert("Couldn't Delete Address", isPresented: .init(
                 get: { errorMessage != nil },
                 set: { if !$0 { errorMessage = nil } }
             )) {
@@ -266,7 +248,7 @@ struct FarmMapView: View {
     private var shouldMonitorRenderedBuildings: Bool {
         displayMode == .buildings
             && !viewModel.isLoadingBuildings
-            && !visibleBuildingFeatures.isEmpty
+            && !viewModel.buildingFeatures.isEmpty
     }
 
     private var showBuildingsOverlay: Bool {
@@ -307,10 +289,10 @@ struct FarmMapView: View {
     private func updateMapData() {
         guard let manager = layerManager else { return }
 
-        manager.updateBuildings(visibleBuildingsData)
+        manager.updateBuildings(viewModel.buildingsData)
         manager.updateAddressNumberLabels(
             addresses: visibleAddressFeatures,
-            buildings: visibleBuildingFeatures,
+            buildings: viewModel.buildingFeatures,
             orderedAddressIdsByBuilding: resolvedAddressIdsByBuilding
         )
 
@@ -318,11 +300,11 @@ struct FarmMapView: View {
             manager.updateAddresses(
                 addressesData,
                 addresses: visibleAddressFeatures,
-                buildings: visibleBuildingFeatures,
+                buildings: viewModel.buildingFeatures,
                 orderedAddressIdsByBuilding: resolvedAddressIdsByBuilding
             )
         } else {
-            manager.updateAddressesFromBuildingCentroids(buildingGeoJSONData: visibleBuildingsData)
+            manager.updateAddressesFromBuildingCentroids(buildingGeoJSONData: viewModel.buildingsData)
         }
 
         updateLayerVisibility()
@@ -360,17 +342,17 @@ struct FarmMapView: View {
             )
             if hasBuildingsLayer {
                 try? map.updateLayer(withId: MapLayerManager.buildingsLayerId, type: FillExtrusionLayer.self) {
-                    $0.visibility = .constant(visibleBuildingFeatures.isEmpty ? .none : .visible)
+                    $0.visibility = .constant(viewModel.buildingFeatures.isEmpty ? .none : .visible)
                 }
             }
             if hasBuildingSelectedGlowLayer {
                 try? map.updateLayer(withId: MapLayerManager.buildingsSelectedGlowLayerId, type: LineLayer.self) {
-                    $0.visibility = .constant(visibleBuildingFeatures.isEmpty ? .none : .visible)
+                    $0.visibility = .constant(viewModel.buildingFeatures.isEmpty ? .none : .visible)
                 }
             }
             if hasBuildingLeadGlowLayer {
                 try? map.updateLayer(withId: MapLayerManager.buildingsLeadGlowLayerId, type: LineLayer.self) {
-                    $0.visibility = .constant(visibleBuildingFeatures.isEmpty ? .none : .visible)
+                    $0.visibility = .constant(viewModel.buildingFeatures.isEmpty ? .none : .visible)
                 }
             }
             if hasTownhomeOverlayLayer {
@@ -478,7 +460,7 @@ struct FarmMapView: View {
             return
         }
 
-        guard !hasRenderedBuildings, !visibleBuildingFeatures.isEmpty else {
+        guard !hasRenderedBuildings, !viewModel.buildingFeatures.isEmpty else {
             showRenderPendingOverlay = false
             return
         }
@@ -598,7 +580,7 @@ struct FarmMapView: View {
         selectedAddressIdForCard = address.addressId
         let gersIdString = address.buildingGersId ?? address.gersId ?? ""
         if !gersIdString.isEmpty,
-           let match = visibleBuildingFeatures.first(where: {
+           let match = viewModel.buildingFeatures.first(where: {
                $0.properties.buildingIdentifierCandidates.contains(where: {
                    $0.caseInsensitiveCompare(gersIdString) == .orderedSame
                }) || ($0.id?.caseInsensitiveCompare(gersIdString) == .orderedSame)
@@ -971,8 +953,8 @@ struct FarmMapView: View {
                 },
                 onToolsAction: { action in
                     switch action {
-                    case .deleteBuilding:
-                        handleDeleteBuilding(building: selectedBuilding, address: selectedAddress)
+                    case .deleteAddress(let addressId):
+                        handleDeleteAddress(addressId)
                     default:
                         break
                     }
@@ -1019,8 +1001,8 @@ struct FarmMapView: View {
                 },
                 onToolsAction: { action in
                     switch action {
-                    case .deleteBuilding:
-                        handleDeleteBuilding(building: selectedBuilding, address: selectedAddress)
+                    case .deleteAddress(let addressId):
+                        handleDeleteAddress(addressId)
                     default:
                         break
                     }
@@ -1071,7 +1053,7 @@ struct FarmMapView: View {
         let normalizedGersId = normalizedBuildingId(gersId)
         guard !normalizedGersId.isEmpty else { return }
 
-        let matchedBuilding = visibleBuildingFeatures.first(where: { building in
+        let matchedBuilding = viewModel.buildingFeatures.first(where: { building in
             buildingIdentifierCandidates(for: building).contains(normalizedGersId)
         })
 
@@ -1277,54 +1259,25 @@ struct FarmMapView: View {
         FarmMapViewModel.makeAddressesGeoJSONData(from: visibleAddresses)
     }
 
-    private func handleDeleteBuilding(
-        building: BuildingProperties?,
-        address: MapLayerManager.AddressTapResult?
-    ) {
-        let resolvedCampaignId = address.flatMap { campaignIdForAddress($0.addressId) } ?? defaultCampaignId
-        let buildingId = building?.canonicalBuildingIdentifier
-            ?? building?.buildingId
-            ?? building?.gersId
-            ?? address?.buildingGersId
-            ?? address?.gersId
-
-        guard let campaignId = resolvedCampaignId,
-              let buildingId = buildingId,
-              !buildingId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            errorMessage = "Couldn't resolve the selected building."
+    private func handleDeleteAddress(_ addressId: UUID) {
+        guard let row = farmAddressRow(for: addressId), row.campaignAddressId == addressId,
+              let campaignId = row.campaignId ?? defaultCampaignId else {
+            errorMessage = "Couldn't resolve the selected campaign address."
             return
         }
 
-        let normalizedId = normalizedBuildingId(buildingId)
-        let linkedAddressIds = buildingId.isEmpty ? [] : addressIdsForBuilding(gersId: buildingId)
-
+        closeLocationCard()
         Task {
             do {
-                try await BuildingLinkService.shared.deleteBuildingAndAddresses(
-                    campaignId: campaignId.uuidString,
-                    buildingId: buildingId
-                )
-
-                await MainActor.run {
-                    if !normalizedId.isEmpty {
-                        deletedBuildingIds.insert(normalizedId)
-                        resolvedAddressIdsByBuilding.removeValue(forKey: normalizedId)
-                    }
-                    linkedAddressIds.forEach { addressId in
-                        deletedAddressIds.insert(addressId)
-                        addressStatuses.removeValue(forKey: addressId)
-                    }
-                    selectedBuilding = nil
-                    selectedAddress = nil
-                    selectedAddressIdForCard = nil
-                    showLocationCard = false
-                    hasRenderedBuildings = false
-                    updateMapData()
-                }
+                try await BuildingLinkService.shared.deleteAddress(campaignId: campaignId.uuidString, addressId: addressId)
+                deletedAddressIds.insert(addressId)
+                addressStatuses.removeValue(forKey: addressId)
+                resolvedAddressIdsByBuilding = resolvedAddressIdsByBuilding.mapValues { $0.filter { $0 != addressId } }
+                layerManager?.removeAddressPinsImmediately([addressId.uuidString.lowercased()])
+                updateMapData()
+                HapticManager.success()
             } catch {
-                await MainActor.run {
-                    errorMessage = error.localizedDescription
-                }
+                errorMessage = error.localizedDescription
             }
         }
     }
@@ -1399,7 +1352,7 @@ struct FarmMapView: View {
 
         for address in visibleAddresses {
             let addressId = address.id
-            let displayStatus = statuses[addressId] ?? .none
+            let displayStatus: AddressStatus = address.resolvedStatus == .doNotKnock ? .doNotKnock : (statuses[addressId] ?? .none)
             addressStatuses[addressId] = displayStatus
             manager.updateAddressState(
                 addressId: addressId.uuidString,
@@ -1408,7 +1361,7 @@ struct FarmMapView: View {
             )
         }
 
-        for building in visibleBuildingFeatures {
+        for building in viewModel.buildingFeatures {
             let identifiers = buildingIdentifierCandidates(for: building)
             guard let buildingId = identifiers.first, !buildingId.isEmpty else { continue }
 

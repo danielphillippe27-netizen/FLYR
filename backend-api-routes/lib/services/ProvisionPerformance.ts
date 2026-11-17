@@ -374,12 +374,14 @@ function prepareParcelsFromRows(parcelRows: LinkerParcelRow[]): PreparedParcel[]
     const geometry = stripGeometryCrs(parcel.geometry ?? parcel.geom);
     if (geometry?.type !== 'Polygon' && geometry?.type !== 'MultiPolygon') return [];
     const feature = turf.feature(geometry);
+    const areaSqm = turf.area(feature);
+    if (!Number.isFinite(areaSqm) || areaSqm <= 0) return [];
     return [{
       id: stringProperty(parcel.id),
       externalId: stringProperty(parcel.externalId),
       geom: geometry,
       bbox: turf.bbox(feature) as [number, number, number, number],
-      areaSqm: Math.max(0, turf.area(feature)),
+      areaSqm,
     }];
   });
 }
@@ -682,16 +684,21 @@ export function buildCanonicalBuildingLinksFromPreparedRows(params: {
   claimedSingleUnitBuildingIds?: Set<string>;
 }): CanonicalBuildingLinkResult {
   const distanceMeters = params.distanceMeters ?? 15;
-  const disambiguationGapMeters = 3;
+  const disambiguationGapMeters = 5;
   const bucketDegrees = params.bucketDegrees ?? DEFAULT_SPATIAL_BUCKET_DEGREES;
   const buckets = params.useSpatialBuckets === false
     ? null
     : buildSpatialBuckets(params.buildings, bucketDegrees, distanceMeters + disambiguationGapMeters);
   const parcels = params.parcels?.length ? prepareParcelsFromRows(params.parcels) : [];
-  const claimedSingleUnitBuildingIds = params.claimedSingleUnitBuildingIds ?? new Set<string>();
+  const claimedSingleUnitBuildingIds = new Set(params.claimedSingleUnitBuildingIds);
 
   const links: AutoBuildingLinkRow[] = [];
   const addressOrphans: AddressOrphanLinkerRow[] = [];
+  const proximityProposals = new Map<string, {
+    address: LinkerAddressRow;
+    building: PreparedBuilding;
+    distanceMeters: number;
+  }[]>();
 
   const pushLink = (address: LinkerAddressRow, building: PreparedBuilding, values: {
     match_type: string;
@@ -772,6 +779,11 @@ export function buildCanonicalBuildingLinksFromPreparedRows(params: {
       continue;
     }
 
+    if (parcels.length > 0 || containmentRejectedByScore) {
+      pushOrphan(address, containmentRejectedByScore ? 'no_containment' : 'no_parcel', null);
+      continue;
+    }
+
     const rankedBuildings = rankNearestBuildings(
       coordinates,
       point,
@@ -781,10 +793,7 @@ export function buildCanonicalBuildingLinksFromPreparedRows(params: {
     const best = rankedBuildings[0] ?? null;
     const nextBest = rankedBuildings[1] ?? null;
     if (!best) {
-      const reason: AddressOrphanReason = containmentRejectedByScore
-        ? 'no_containment'
-        : (parcels.length === 0 ? 'no_parcel' : 'proximity_too_far');
-      pushOrphan(address, reason, null);
+      pushOrphan(address, 'no_parcel', null);
       continue;
     }
 
@@ -798,22 +807,29 @@ export function buildCanonicalBuildingLinksFromPreparedRows(params: {
       continue;
     }
 
-    const bestCanAcceptMultiple = best.building.is_multi_unit ||
-      best.building.is_townhome ||
-      (best.building.units_count ?? 1) > 1;
-    if (!bestCanAcceptMultiple && claimedSingleUnitBuildingIds.has(best.building.id)) {
-      pushOrphan(address, 'proximity_ambiguous', best);
-      continue;
-    }
+    const proposals = proximityProposals.get(best.building.id) ?? [];
+    proposals.push({ address, ...best });
+    proximityProposals.set(best.building.id, proposals);
+  }
 
-    if (best) {
-      pushLink(address, best.building, {
+  // Resolve claims after containment and parcel links so address order cannot
+  // give a distance-only match priority over stronger evidence.
+  for (const [buildingId, proposals] of proximityProposals) {
+    const building = proposals[0].building;
+    const acceptsMultiple = building.is_multi_unit || building.is_townhome || (building.units_count ?? 1) > 1;
+    const conflict = !acceptsMultiple && (proposals.length > 1 || claimedSingleUnitBuildingIds.has(buildingId));
+
+    for (const proposal of proposals) {
+      if (conflict) {
+        pushOrphan(proposal.address, 'proximity_ambiguous', proposal);
+        continue;
+      }
+      pushLink(proposal.address, building, {
         match_type: 'nearest_building_15m',
         link_source: 'auto',
-        confidence: Math.max(0, Math.min(1, 1 - best.distanceMeters / distanceMeters)),
-        distance_meters: best.distanceMeters,
+        confidence: Math.max(0, Math.min(1, 1 - proposal.distanceMeters / distanceMeters)),
+        distance_meters: proposal.distanceMeters,
       });
-      continue;
     }
   }
 

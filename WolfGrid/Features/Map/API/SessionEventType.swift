@@ -23,11 +23,11 @@ enum SessionEventType: String, Codable, CaseIterable {
     /// `nil` when no session event should be logged for this status.
     static func recordedVisitEventType(for status: AddressStatus) -> SessionEventType? {
         switch status {
-        case .none, .untouched:
+        case .none, .untouched, .doNotKnock:
             return nil
         case .delivered:
             return .flyerLeft
-        case .noAnswer, .talked, .appointment, .doNotKnock, .futureSeller, .hotLead:
+        case .noAnswer, .talked, .appointment, .futureSeller, .hotLead:
             return .conversation
         }
     }

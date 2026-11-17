@@ -91,6 +91,9 @@ struct SessionMapView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea(.all)
+        .overlay {
+            SessionMilestoneOverlay(manager: manager, isObstructed: showingTargets || showEndSessionConfirmation || sessionToolsExpanded || manager.showLongSessionPrompt)
+        }
         .alert("Are you sure?", isPresented: $showEndSessionConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button(manager.isEndingSession ? "Ending..." : "End", role: .destructive) {

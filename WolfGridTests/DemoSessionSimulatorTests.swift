@@ -16,27 +16,87 @@ final class DemoSessionSimulatorTests: XCTestCase {
         }
     }
 
+    func testDoNotKnockRemovesDoorCreditAndDoesNotCountAConversation() async throws {
+        let manager = SessionManager.shared
+        let home = UUID()
+        manager.startDemoBuildingSession(campaignId: UUID(), targetBuildings: [home.uuidString],
+            centroids: [:], initialLocation: nil)
+        manager.markDemoCompletionFast(targetId: home.uuidString, addressIds: [home],
+            buildingId: nil, coordinate: nil, status: .talked)
+        manager.reconcileVisitedAddressMetric(addressId: home, status: .doNotKnock)
+        try await manager.undoCompletion(home.uuidString)
+        XCTAssertEqual(manager.completedCount, 0)
+        XCTAssertEqual(manager.addressesMarkedDelivered, 0)
+        XCTAssertEqual(manager.conversationsHad, 0)
+        await manager.stopBuildingSession(presentSummary: false)
+    }
+
+    func testReverseHomeRemovesOnlyItsStatsAndCanBeRepeated() async throws {
+        let manager = SessionManager.shared
+        let first = UUID()
+        let second = UUID()
+        manager.startDemoBuildingSession(campaignId: UUID(),
+            targetBuildings: [first.uuidString, second.uuidString], centroids: [:], initialLocation: nil)
+        for address in [first, second] {
+            manager.markDemoCompletionFast(targetId: address.uuidString, addressIds: [address],
+                buildingId: nil, coordinate: nil, status: .appointment)
+        }
+        XCTAssertEqual(manager.completedCount, 2)
+        XCTAssertEqual(manager.addressesMarkedDelivered, 2)
+        XCTAssertEqual(manager.conversationsHad, 2)
+        XCTAssertEqual(manager.appointmentsSet, 2)
+
+        for _ in 0..<2 {
+            manager.reconcileVisitedAddressMetric(addressId: first, status: .untouched)
+            try await manager.undoCompletion(first.uuidString)
+            XCTAssertEqual(manager.completedCount, 1)
+            XCTAssertEqual(manager.addressesMarkedDelivered, 1)
+            XCTAssertEqual(manager.conversationsHad, 1)
+            XCTAssertEqual(manager.appointmentsSet, 1)
+        }
+        manager.markDemoCompletionFast(targetId: first.uuidString, addressIds: [first],
+            buildingId: nil, coordinate: nil, status: .appointment)
+        XCTAssertEqual(manager.completedCount, 2)
+        XCTAssertEqual(manager.conversationsHad, 2)
+        XCTAssertEqual(manager.appointmentsSet, 2)
+        await manager.stopBuildingSession(presentSummary: false)
+    }
+
+    func testHomeGoalSurvivesFewerMapTargets() {
+        let goal = GoalType.knocks
+        let mode = SessionMode.doorKnocking
+
+        XCTAssertGreaterThanOrEqual(goal.maximumAmount(for: mode, targetCount: 0), 40)
+        XCTAssertEqual(goal.normalizedAmount(40, for: mode, targetCount: 0), 40)
+        XCTAssertEqual(goal.normalizedAmount(40, for: mode, targetCount: 18), 40)
+        XCTAssertEqual(goal.normalizedAmount(140, for: mode, targetCount: 18), 140)
+        XCTAssertEqual(goal.defaultAmount(for: mode, targetCount: 18), 18)
+    }
+
     func testSessionGoalProgressDoesNotUseFarmSizeOrGrowWithMapEdits() async {
         let manager = SessionManager.shared
         let route = steps(100)
         manager.startDemoBuildingSession(campaignId: UUID(), targetBuildings: route.map { $0.target.id },
             centroids: [:], initialLocation: nil)
         manager.goalType = .knocks
-        manager.goalAmount = 10
+        manager.goalAmount = 40
         XCTAssertEqual(manager.countProgress, 0)
-        for step in route.prefix(5) {
+        for step in route.prefix(20) {
             manager.markDemoCompletionFast(targetId: step.target.id, addressIds: [], buildingId: step.target.id,
                 coordinate: step.target.coordinate, status: .delivered)
         }
-        XCTAssertEqual(manager.goalCurrentValue, 5)
+        XCTAssertEqual(manager.goalCurrentValue, 20)
         XCTAssertEqual(manager.progressPercentage, 0.5)
         XCTAssertEqual(manager.countProgress, 0.5)
-        XCTAssertEqual(manager.goalRemainingAmount, 5)
+        XCTAssertEqual(manager.goalRemainingAmount, 20)
         manager.recordManualPinTarget(addressId: UUID())
         XCTAssertEqual(manager.targetCount, 101)
-        XCTAssertEqual(manager.goalAmount, 10)
+        XCTAssertEqual(manager.goalAmount, 40)
         XCTAssertEqual(manager.countProgress, 0.5)
-        manager.goalAmount = 4
+        for step in route[20..<40] {
+            manager.markDemoCompletionFast(targetId: step.target.id, addressIds: [], buildingId: step.target.id,
+                coordinate: step.target.coordinate, status: .delivered)
+        }
         XCTAssertEqual(manager.countProgress, 1)
         XCTAssertEqual(manager.goalRemainingAmount, 0)
         await manager.stopBuildingSession(presentSummary: false)

@@ -1,0 +1,19 @@
+Short device profile, Release + FARM_OPENING_PROBE
+Recording: 2026-11-05T22:26:06.508-05:00 through 22:26:07.802-05:00
+Duration: 1.294358 seconds; ended early because Instruments reported device disconnection.
+App: WolfGrid pid 18856
+Image UUID: 83C515BC-4CBC-3AD4-87C9-08C12D789070; load address 0x102c90000
+Symbols resolved against the matching local Release dSYM with atos.
+
+Main-thread sampled CPU: 332 ms total. Inclusive counts are not additive.
+CampaignMapView.body: 77 ms
+CampaignMapView.walkModeRoute: 74 ms
+CampaignMapView.uncached_walkModeRoute: 70 ms
+MapView.updateFromDisplayLink: 95 ms
+
+walkModeRoute was cached only within a single body preparation outside demo mode.
+The Walk Mode button and route-count observer evaluated it on normal view updates,
+including while Walk Mode was inactive. The fix reuses the existing geometry-keyed
+cache, which invalidates on source/address/correction changes. Route-scoped and demo
+views retain their prior fallback behavior. This short capture identifies repeated
+main-thread route construction; it is not a complete profile of every hitch.

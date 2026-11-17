@@ -193,6 +193,7 @@ struct StandardCampaignGoogleMapView: UIViewRepresentable {
     let campaignId: String
     let markers: [StandardCampaignMapMarker]
     let pathCoordinates: [CLLocationCoordinate2D]
+    var pathSegments: [[CLLocationCoordinate2D]]? = nil
     let boundaryCoordinates: [CLLocationCoordinate2D]
     let fallbackCenter: CLLocationCoordinate2D?
     let initialCamera: StandardCampaignMapCamera?
@@ -229,7 +230,7 @@ struct StandardCampaignGoogleMapView: UIViewRepresentable {
         mapView.isBuildingsEnabled = true
         mapView.isTrafficEnabled = false
         mapView.isIndoorEnabled = false
-        mapView.isMyLocationEnabled = showUserLocation
+        mapView.isMyLocationEnabled = false
         mapView.padding = contentInsets
 
         mapView.settings.compassButton = false
@@ -300,7 +301,7 @@ struct StandardCampaignGoogleMapView: UIViewRepresentable {
         var parent: StandardCampaignGoogleMapView
         var lastTheme: [Bool]?
         private var lastMarkerData: [UUID: StandardCampaignMapMarker] = [:]
-        private var lastPath: [CLLocationCoordinate2D] = []
+        private var lastPathSegments: [[CLLocationCoordinate2D]] = []
         private var lastBoundary: [CLLocationCoordinate2D] = []
         private var lastFollowCoordinate: CLLocationCoordinate2D?
         private(set) var userLocationMarker: GMSMarker?
@@ -339,8 +340,9 @@ struct StandardCampaignGoogleMapView: UIViewRepresentable {
                 userLocationMarker?.map = nil
                 userHeadingMarker?.map = nil
                 userAccuracyCircle?.map = nil
-                // The SDK can supply its native location dot before the session's first fix.
-                mapView.isMyLocationEnabled = parent.showUserLocation
+                // A native fallback would bypass the session quality gate during
+                // startup or signal loss and show the very fix we rejected.
+                mapView.isMyLocationEnabled = false
                 return
             }
             mapView.isMyLocationEnabled = false
@@ -394,7 +396,7 @@ struct StandardCampaignGoogleMapView: UIViewRepresentable {
         }
 
         private var markersByAddressId: [UUID: GMSMarker] = [:]
-        private var pathPolyline: GMSPolyline?
+        private(set) var pathPolylines: [GMSPolyline] = []
         private var boundaryPolygon: GMSPolygon?
         private var tapCircle: GMSCircle?
         private var lastCampaignId: String?
@@ -509,24 +511,23 @@ struct StandardCampaignGoogleMapView: UIViewRepresentable {
         }
 
         func syncPath(on mapView: GMSMapView) {
-            guard !sameCoordinates(lastPath, parent.pathCoordinates) else { return }
-            lastPath = parent.pathCoordinates
-            pathPolyline?.map = nil
-            pathPolyline = nil
-
-            let validCoordinates = parent.pathCoordinates.filter(CLLocationCoordinate2DIsValid)
-            guard validCoordinates.count >= 2 else {
-                return
+            let segments = parent.pathSegments ?? [parent.pathCoordinates]
+            guard segments.count != lastPathSegments.count ||
+                    !zip(segments, lastPathSegments).allSatisfy({ sameCoordinates($0, $1) }) else { return }
+            lastPathSegments = segments
+            pathPolylines.forEach { $0.map = nil }
+            pathPolylines = []
+            for segment in segments {
+                let validCoordinates = segment.filter(CLLocationCoordinate2DIsValid)
+                guard validCoordinates.count >= 2 else { continue }
+                let path = GMSMutablePath()
+                validCoordinates.forEach { path.add($0) }
+                let polyline = GMSPolyline(path: path)
+                polyline.strokeColor = UIColor.white.withAlphaComponent(0.9)
+                polyline.strokeWidth = 4
+                polyline.map = mapView
+                pathPolylines.append(polyline)
             }
-
-            let path = GMSMutablePath()
-            validCoordinates.forEach { path.add($0) }
-
-            let polyline = GMSPolyline(path: path)
-            polyline.strokeColor = UIColor.white.withAlphaComponent(0.9)
-            polyline.strokeWidth = 4
-            polyline.map = mapView
-            pathPolyline = polyline
         }
 
         func syncBoundary(on mapView: GMSMapView) {

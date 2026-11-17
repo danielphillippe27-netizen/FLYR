@@ -138,4 +138,36 @@ final class StandardCampaignGoogleMapCoordinatorTests: XCTestCase {
         XCTAssertFalse(map.isMyLocationEnabled)
     }
 
+    func testLostTrustedLocationDoesNotEnableUnfilteredSDKLocation() throws {
+        let map = try map()
+        let coordinator = parent([], userLocation: CLLocation(latitude: 43.65, longitude: -79.38),
+                                 showUserLocation: true).makeCoordinator()
+        coordinator.syncUserLocation(on: map)
+        XCTAssertNotNil(coordinator.userLocationMarker?.map)
+        coordinator.parent = parent([], userLocation: nil, showUserLocation: true)
+        coordinator.syncUserLocation(on: map)
+        XCTAssertNil(coordinator.userLocationMarker?.map)
+        XCTAssertFalse(map.isMyLocationEnabled)
+    }
+
+    func testRouteGapCreatesSeparatePolylinesAndReusesUnchangedGeometry() throws {
+        let map = try map()
+        var configuration = parent([])
+        configuration.pathSegments = [
+            [.init(latitude: 43.65, longitude: -79.38), .init(latitude: 43.6501, longitude: -79.38)],
+            [.init(latitude: 43.66, longitude: -79.38), .init(latitude: 43.6601, longitude: -79.38)]
+        ]
+        let coordinator = configuration.makeCoordinator()
+        coordinator.syncPath(on: map)
+        XCTAssertEqual(coordinator.pathPolylines.count, 2)
+        let first = try XCTUnwrap(coordinator.pathPolylines.first)
+        XCTAssertEqual(first.path?.count(), 2)
+        coordinator.syncPath(on: map)
+        XCTAssertTrue(coordinator.pathPolylines.first === first)
+        coordinator.parent.pathSegments = []
+        coordinator.syncPath(on: map)
+        XCTAssertTrue(coordinator.pathPolylines.isEmpty)
+        XCTAssertNil(first.map)
+    }
+
 }

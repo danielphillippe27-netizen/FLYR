@@ -716,6 +716,8 @@ struct NewCampaignScreen: View {
         let regionTrace = PerfTrace.begin("campaign_create", "infer_provision_region", fields: [
             "points": polygon.count
         ])
+        let workspaceTrace = PerfTrace.begin("campaign_create", "resolve_workspace", fields: [:])
+        async let resolvedWorkspaceId = RoutePlansAPI.shared.primaryWorkspaceIdForCurrentUser()
         let provisionRegionCode = await inferredProvisionRegionCode(for: polygon)
         regionTrace.end(status: provisionRegionCode == nil ? "none" : "resolved", fields: [
             "region": provisionRegionCode ?? "nil"
@@ -724,8 +726,7 @@ struct NewCampaignScreen: View {
         if let provisionRegionCode {
             print("🗺️ [CAMPAIGN DEBUG] Inferred provision region: \(provisionRegionCode)")
         }
-        let workspaceTrace = PerfTrace.begin("campaign_create", "resolve_workspace", fields: [:])
-        let workspaceId = await RoutePlansAPI.shared.primaryWorkspaceIdForCurrentUser()
+        let workspaceId = await resolvedWorkspaceId
         workspaceTrace.end(status: workspaceId == nil ? "missing" : "resolved", fields: [
             "workspace": workspaceId?.uuidString ?? "nil"
         ])
@@ -788,9 +789,9 @@ struct NewCampaignScreen: View {
 
     @MainActor
     private func saveCampaignDetailsTapped() async {
-        guard var campaign = createdCampaign else { return }
+        guard let campaignId = createdCampaign?.id else { return }
         let trace = PerfTrace.begin("campaign_create", "save_campaign_details", fields: [
-            "campaign": campaign.id.uuidString,
+            "campaign": campaignId.uuidString,
             "mapReady": campaignMapDataReady
         ])
         if detailsSaved && !isProvisioningCampaign && campaignMapDataReady {
@@ -804,11 +805,13 @@ struct NewCampaignScreen: View {
 
         do {
             try await CampaignsAPI.shared.updateCampaignDetails(
-                campaignId: campaign.id,
+                campaignId: campaignId,
                 name: trimmedCampaignName,
                 type: campaignType,
                 description: description
             )
+            // Provisioning can publish map readiness while the details write is in flight.
+            guard var campaign = createdCampaign, campaign.id == campaignId else { return }
             campaign.name = trimmedCampaignName
             campaign.type = campaignType
             createdCampaign = campaign
@@ -830,9 +833,6 @@ struct NewCampaignScreen: View {
                     regionCode: pendingProvision.regionCode
                 )
             }
-            await provisionMonitor.refreshLatest()
-            await reconcileTrackedProvisionState()
-
             if campaignMapDataReady {
                 await openCreatedCampaign()
             } else {

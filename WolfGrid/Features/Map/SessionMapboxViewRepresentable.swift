@@ -231,6 +231,7 @@ struct SessionMapboxViewRepresentable: UIViewRepresentable {
 
             let emptyCollection = FeatureCollection(features: [])
             guard let loc = location else {
+                lastUserLocationSnapshot = nil
                 map.updateGeoJSONSource(withId: userLocationSourceId, geoJSON: .featureCollection(emptyCollection))
                 return
             }
@@ -248,6 +249,7 @@ struct SessionMapboxViewRepresentable: UIViewRepresentable {
         }
 
         func updateCamera(location: CLLocation?, headingState: MapHeadingPresentationState) {
+            if location == nil { lastCameraSnapshot = nil }
             guard let mapView = mapView,
                   let location = location else { return }
             let heading = manualCameraPose?.bearing ?? headingState.heading ?? lastCameraSnapshot?.heading ?? 0

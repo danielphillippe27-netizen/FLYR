@@ -3,6 +3,23 @@ import Foundation
 import Supabase
 import UIKit
 
+/// Shared by tiled, edited and temporary numbers in both Farm and Campaign.
+enum PropertyAddressLabelPolicy {
+    static let minimumZoom: Double = 16
+    static let openingOpacity: Double = 0.9
+
+    static var zoomOpacity: Exp {
+        Exp(.interpolate) {
+            Exp(.linear)
+            Exp(.zoom)
+            minimumZoom
+            openingOpacity
+            17.1
+            1.0
+        }
+    }
+}
+
 @MainActor
 protocol DiamondGeometryProvider {
     func installGeometry(
@@ -36,22 +53,9 @@ final class VectorTileDiamondGeometryProvider: DiamondGeometryProvider {
     static let parcelOverviewMinZoom: Double = 0.0
     static let parcelOverviewMaxZoom: Double = 24.0
     static let addressLayerMinZoom: Double = 10.0
-    static let addressNumberLayerMinZoom: Double = 16.0
+    static let addressNumberLayerMinZoom = PropertyAddressLabelPolicy.minimumZoom
     static var addressNumberZoomOpacityExpression: Exp {
-        Exp(.interpolate) {
-            Exp(.linear)
-            Exp(.zoom)
-            Self.addressNumberLayerMinZoom
-            0.0
-            16.25
-            0.28
-            16.5
-            0.62
-            16.8
-            0.9
-            17.1
-            1.0
-        }
+        PropertyAddressLabelPolicy.zoomOpacity
     }
 
     static var addressNumberOpacityExpression: Exp {
@@ -68,13 +72,7 @@ final class VectorTileDiamondGeometryProvider: DiamondGeometryProvider {
             Exp(.linear)
             Exp(.zoom)
             Self.addressNumberLayerMinZoom
-            0.0
-            16.25
-            Exp(.switchCase) { linkedExpression; 0.28; 0.0 }
-            16.5
-            Exp(.switchCase) { linkedExpression; 0.62; 0.0 }
-            16.8
-            Exp(.switchCase) { linkedExpression; 0.9; 0.0 }
+            Exp(.switchCase) { linkedExpression; PropertyAddressLabelPolicy.openingOpacity; 0.0 }
             17.1
             Exp(.switchCase) { linkedExpression; 1.0; 0.0 }
         }
@@ -206,9 +204,16 @@ final class VectorTileDiamondGeometryProvider: DiamondGeometryProvider {
         try applyAddressFilters(on: mapView)
     }
 
+    func excludeCanonicalAddressesImmediately(_ ids: Set<String>, on mapView: MapView) throws {
+        guard !ids.isEmpty else { return }
+        canonicalAddressExcludedIds.formUnion(ids)
+        try applyAddressFilters(on: mapView)
+    }
+
     static func canonicalAddressIdentityFilter(included: [String]?, excluded: Set<String>) -> Exp {
         if let included {
-            return Exp(.inExpression) { Exp(.get) { "canonical_id" }; Exp(.literal) { included } }
+            let visible = excluded.isEmpty ? included : included.filter { !excluded.contains($0.lowercased()) }
+            return Exp(.inExpression) { Exp(.get) { "canonical_id" }; Exp(.literal) { visible } }
         }
         guard !excluded.isEmpty else { return Exp(.eq) { Exp(.literal) { 1 }; 1 } }
         return Exp(.not) {
@@ -518,7 +523,7 @@ final class VectorTileDiamondGeometryProvider: DiamondGeometryProvider {
         fill.fillExtrusionColor = .expression(
             statusFillColorExpression(
                 defaultColor: MapStatusColor.untouched,
-                selectedOverridesStatus: true
+                respectsBuildingHighlightSuppression: true
             )
         )
         fill.fillExtrusionHeight = .expression(
@@ -656,7 +661,20 @@ final class VectorTileDiamondGeometryProvider: DiamondGeometryProvider {
         fill.minZoom = parcelOverviewMinZoom
         fill.maxZoom = parcelOverviewMaxZoom
         fill.filter = parcelFilter
-        try map.addLayer(fill)
+        // Local townhome segments are installed before the canonical tiles.
+        // Keep the ground parcels below those existing roofs as well as the
+        // tiled buildings added next, including after a tile-source reinstall.
+        let roofLayerIDs: Set<String> = [
+            MapLayerManager.buildingsLayerId,
+            MapLayerManager.townhomeOverlayLayerId,
+            MapLayerManager.addressesLayerId,
+            Self.buildingFillLayerId
+        ]
+        if let roof = map.allLayerIdentifiers.first(where: { roofLayerIDs.contains($0.id) }) {
+            try map.addLayer(fill, layerPosition: .below(roof.id))
+        } else {
+            try map.addLayer(fill)
+        }
 
         var line = LineLayer(id: parcelLineLayerId, source: sourceId)
         line.sourceLayer = sourceLayer
@@ -1114,7 +1132,7 @@ final class VectorTileDiamondGeometryProvider: DiamondGeometryProvider {
 
     private func statusFillColorExpression(
         defaultColor: UIColor,
-        selectedOverridesStatus: Bool = false
+        respectsBuildingHighlightSuppression: Bool = false
     ) -> Exp {
         return Exp(.switchCase) {
             Exp(.eq) { Exp(.coalesce) { Exp(.featureState) { "edit_selected" }; false }; true }
@@ -1124,7 +1142,12 @@ final class VectorTileDiamondGeometryProvider: DiamondGeometryProvider {
             isTeammateOwnedExpression()
             MapStatusColor.teammateTouched
 
-            selectedOverridesStatus ? isSelectedHighlightVisibleExpression() : isSelectedUnvisitedStatusExpression()
+            Exp(.all) {
+                isSelectedUnvisitedStatusExpression()
+                if respectsBuildingHighlightSuppression {
+                    isSelectedHighlightVisibleExpression()
+                }
+            }
             MapStatusColor.selectedHome
 
             Exp(.any) {
@@ -1241,7 +1264,7 @@ final class VectorTileDiamondGeometryProvider: DiamondGeometryProvider {
             }
             Exp(.match) {
                 statusValueExpression()
-                ["none", "not_visited", "unvisited", "flyer_unvisited"]
+                ["none", "not_visited", "unvisited", "untouched", "flyer_unvisited"]
                 true
                 false
             }

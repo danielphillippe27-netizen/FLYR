@@ -145,7 +145,7 @@ export type CanonicalCampaignMapBundleResponse = {
 const EMPTY_FEATURE_COLLECTION: FeatureCollection = { type: 'FeatureCollection', features: [] };
 const ADDRESS_TTL_MS = 15 * 60 * 1000;
 const STATIC_GEOMETRY_TTL_MS = 24 * 60 * 60 * 1000;
-const MAP_BUNDLE_CACHE_VERSION = 'canonical-map-bundle-v10';
+const MAP_BUNDLE_CACHE_VERSION = 'canonical-map-bundle-v11';
 const PARCEL_RESOLUTION_VERSION = 'pmtiles-v2';
 const STRICT_NEAREST_LINK_MAX_DISTANCE_METERS = 15;
 const STRICT_PROXIMITY_LINK_MAX_DISTANCE_METERS = 25;
@@ -1168,20 +1168,23 @@ export class CampaignMapBundleService {
   }
 
   async resolve(campaignId: string, localSignature?: string | null): Promise<CampaignMapBundleServiceResult> {
-    const source = await this.measure('source', () => this.fetchSourceVersion(campaignId));
-    const current = await this.measure('current', () => this.fetchCurrentBundle(campaignId));
-    const polishedCacheMeta = await this.measure('polished_cache_meta', () =>
-      this.fetchPolishedBuildingCacheMeta(campaignId)
-    );
+    const [source, current, polishedCacheMeta, parcelPreparationInProgress] = await Promise.all([
+      this.measure('source', () => this.fetchSourceVersion(campaignId)),
+      this.measure('current', () => this.fetchCurrentBundle(campaignId)),
+      this.measure('polished_cache_meta', () => this.fetchPolishedBuildingCacheMeta(campaignId)),
+      this.measure('parcel_status', () => this.isPreparingInitialParcels(campaignId)),
+    ]);
     const needsCacheVersionRefresh = current ? currentBundleNeedsCacheVersionRefresh(current) : false;
-    const needsParcelBackfill = current ? currentBundleNeedsParcelBackfill(current) : false;
+    const needsParcelBackfill = current && !parcelPreparationInProgress
+      ? currentBundleNeedsParcelBackfill(current) || current.counts?.parcel_source === 'provision_processing'
+      : false;
     const needsPersistedParcelRefresh = current
       ? currentBundleNeedsPersistedParcelRefresh(current, source.raw)
       : false;
     const needsPolishedCacheRefresh = current
       ? currentBundleNeedsPolishedCacheRefresh(current, polishedCacheMeta)
       : false;
-    const needsLinkRepair = current
+    const needsLinkRepair = current && !parcelPreparationInProgress
       ? currentBundleNeedsLinkRepair(current)
       : false;
 
@@ -1221,6 +1224,7 @@ export class CampaignMapBundleService {
       forceRefreshAllLayers: needsCacheVersionRefresh,
       forceRefreshBuildings: needsPolishedCacheRefresh,
       forceRefreshParcels: needsParcelBackfill || needsPersistedParcelRefresh,
+      parcelPreparationInProgress,
     });
     return { status: 'ok', bundle };
   }
@@ -1263,6 +1267,15 @@ export class CampaignMapBundleService {
     return { sourceVersion, linkSourceVersion, raw };
   }
 
+  private async isPreparingInitialParcels(campaignId: string): Promise<boolean> {
+    const { data } = await this.supabase
+      .from('campaigns')
+      .select('provision_phase, parcel_enrichment_status')
+      .eq('id', campaignId)
+      .maybeSingle();
+    return data?.provision_phase === 'map_ready' && data.parcel_enrichment_status === 'processing';
+  }
+
   private async fetchCurrentBundle(campaignId: string): Promise<CurrentBundleRow | null> {
     const { data, error } = await this.supabase
       .from('campaign_map_bundles')
@@ -1285,6 +1298,7 @@ export class CampaignMapBundleService {
       forceRefreshAllLayers?: boolean;
       forceRefreshBuildings?: boolean;
       forceRefreshParcels?: boolean;
+      parcelPreparationInProgress?: boolean;
     } = {}
   ): Promise<CanonicalCampaignMapBundleResponse> {
     const now = new Date();
@@ -1327,14 +1341,17 @@ export class CampaignMapBundleService {
           ? Promise.resolve(asFeatureCollection(current!.buildings_geojson))
           : this.fetchBuildingsFeatureCollection(campaignId)
       ),
-      this.measure('parcels', () =>
-        shouldReuseParcels
+      this.measure('parcels', () => {
+        if (!shouldReuseParcels && options.parcelPreparationInProgress) {
+          return Promise.resolve({ collection: { ...EMPTY_FEATURE_COLLECTION }, source: 'provision_processing' });
+        }
+        return shouldReuseParcels
           ? Promise.resolve({
               collection: asFeatureCollection(current!.parcels_geojson),
               source: normalizedString(current!.counts?.parcel_source) ?? 'current_bundle',
             })
-          : this.fetchParcelsFeatureCollection(campaignId)
-      ),
+          : this.fetchParcelsFeatureCollection(campaignId);
+      }),
       this.measure('roads', () =>
         shouldReuseRoads
           ? Promise.resolve(asFeatureCollection(current!.roads_geojson))
@@ -1348,7 +1365,8 @@ export class CampaignMapBundleService {
       campaignId,
       effectiveLinkSourceVersion,
       addresses.features.length,
-      buildings.features.length
+      buildings.features.length,
+      options.parcelPreparationInProgress
     );
     if (linkBundle.repaired) {
       const refreshedSource = await this.measure('source_after_link_repair', () =>
@@ -1365,7 +1383,13 @@ export class CampaignMapBundleService {
     }
 
     const canonicalAddressBundle = canonicalizeCampaignMapBundleAddresses(addresses);
-    const links = canonicalizeCampaignMapBundleLinksForDisplay(linkBundle.links, canonicalAddressBundle);
+    // Deferred parcel enrichment can arrive after distance-only links were written.
+    const eligibleLinks = parcelBundle.collection.features.length > 0
+      ? linkBundle.links.filter((link) =>
+        link.match_type !== 'nearest_building_15m' || ['manual', 'client_auto'].includes(link.link_source)
+      )
+      : linkBundle.links;
+    const links = canonicalizeCampaignMapBundleLinksForDisplay(eligibleLinks, canonicalAddressBundle);
     const linksStatus = linkBundle.linksStatus === 'client_fallback_required'
       ? linkBundle.linksStatus
       : links.length === 0
@@ -1460,7 +1484,8 @@ export class CampaignMapBundleService {
     campaignId: string,
     linkSourceVersion: string | null,
     addressCount: number,
-    buildingCount: number
+    buildingCount: number,
+    parcelPreparationInProgress?: boolean
   ): Promise<{ linksStatus: LinksStatus; links: CampaignMapBundleLink[]; repaired: boolean }> {
     let links = await this.measure('links', () => this.fetchLinks(campaignId));
     let linksStatus: LinksStatus = linksStatusForStoredLinks(links, linkSourceVersion);
@@ -1471,7 +1496,7 @@ export class CampaignMapBundleService {
       buildingCount,
     });
 
-    if (!shouldRepairLinks) {
+    if (parcelPreparationInProgress || !shouldRepairLinks) {
       return { linksStatus, links, repaired: false };
     }
 

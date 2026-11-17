@@ -18,6 +18,7 @@ private struct WolfyHomeContent: View {
     let userID: UUID
     let workspaceID: UUID
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model = WolfyHomeModel()
     @StateObject private var coach = WolfyCoachStore()
@@ -106,7 +107,11 @@ private struct WolfyHomeContent: View {
                     VStack(spacing: 14) {
                         weeklyHeader
                         if salesHome {
-                            FieldSalesCommissionHomeView(refreshToken: model.summary.sales?.as_of, showsHeader: false)
+                            WolfySalesHomeSummary(
+                                workspaceID: workspaceID,
+                                weeklyDoors: weeklyDoors,
+                                refreshToken: model.summary.sales?.as_of
+                            )
                         } else {
                             weeklyHero
                             funnel
@@ -166,6 +171,15 @@ private struct WolfyHomeContent: View {
     private var weeklyHeader: some View {
         HStack {
             Text("THIS WEEK").font(.caption.weight(.semibold)).tracking(2).foregroundStyle(.secondary)
+            if !salesHome, let completed = weeklyDoors, let target = weeklyGoal, completed >= target {
+                Image(systemName: "checkmark")
+                    .font(.headline)
+                    .foregroundStyle(colorScheme == .dark
+                        ? Color(red: 0.48, green: 0.79, blue: 0.64)
+                        : Color(red: 0.16, green: 0.44, blue: 0.29))
+                    .accessibilityLabel("Weekly goal complete")
+                    .transition(.scale.combined(with: .opacity))
+            }
             Spacer()
             if model.isLoading { ProgressView().controlSize(.small) }
             Menu {
@@ -220,8 +234,8 @@ private struct WolfyHomeContent: View {
         }.padding(.vertical, 8)
     }
     @ViewBuilder private var funnelMetrics: some View {
-        funnelMetric("Doors", value: weeklyDoors.map(String.init), detail: "This week")
-        funnelMetric("Talks", value: weekFact("conversations")?.value, detail: rate("conversation_rate", label: "answer rate"))
+        funnelMetric("Doors", value: model.summary.metrics?.doors.formatted(), detail: "Today", hint: "")
+        funnelMetric("Talks", value: weekFact("conversations")?.value, detail: rate("conversation_rate", label: "answer"))
         funnelMetric("Leads", value: weekFact("leads")?.value, detail: rate("lead_per_conversation", label: "of talks"))
         funnelMetric("Appts", value: weekFact("appointments")?.value, detail: rate("appointment_per_lead", label: "of leads"))
     }
@@ -229,14 +243,19 @@ private struct WolfyHomeContent: View {
         guard let value = weekFact(key)?.value.flatMap(Double.init) else { return "— \(label)" }
         return "\(Int(value.rounded()))% \(label)"
     }
-    private func funnelMetric(_ label: String, value: String?, detail: String) -> some View {
+    private func funnelMetric(
+        _ label: String,
+        value: String?,
+        detail: String,
+        hint: LocalizedStringKey = "This week. Activity ratios compare counts, not matched lead conversion."
+    ) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(label.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(1).foregroundStyle(.secondary)
             Text(value ?? "—").font(.system(.title2, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
             Text(detail).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.frame(minWidth: 62, maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
-            .accessibilityHint("This week. Activity ratios compare counts, not matched lead conversion.")
+            .accessibilityHint(hint)
     }
     private var wolfy: some View {
         WolfyHomeCompanion(user:userID,workspace:workspaceID,summary:model.summary,
@@ -385,7 +404,6 @@ struct WolfyWeeklyRing: View {
                     .lineLimit(1).minimumScaleFactor(0.5)
                 Text(target.map { "/ \($0) DOORS" } ?? "DOORS THIS WEEK")
                     .font(.caption.weight(.medium)).tracking(1).foregroundStyle(.secondary)
-                if done { Image(systemName: "checkmark").font(.headline).foregroundStyle(ringColor).transition(.scale.combined(with: .opacity)) }
             }.padding(20)
         }.padding(6).accessibilityElement(children: .ignore)
             .accessibilityLabel("\(completed.map(String.init) ?? "Unavailable") of \(target.map(String.init) ?? "no target") doors this week")

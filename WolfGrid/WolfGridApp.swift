@@ -94,7 +94,10 @@ struct WolfGridApp: App {
                 .environmentObject(campaignDownloadService)
                 .environmentObject(offlinePreloadCoordinator)
                 .task {
-                    #if DEBUG
+                    #if DEBUG || FARM_OPENING_PROBE
+                    if ProcessInfo.processInfo.environment["WOLFGRID_OPENING_TEST"] == "1" {
+                        UIApplication.shared.isIdleTimerDisabled = true
+                    }
                     guard !ProcessInfo.processInfo.arguments.contains("--canonical-tiles-verification") else { return }
                     #endif
                     // Health check in background with lower priority - don't block UI

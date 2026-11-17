@@ -43,14 +43,6 @@ enum RecommendationsEngine {
             ))
         }
         
-        // Cycle analysis
-        if cycles.isEmpty && touches.count > 10 {
-            recommendations.append(FarmRecommendation(
-                title: "Build Cycle History",
-                detail: "Cycle groupings help track progress through your farm workflow. Keep touches flowing so the next cycle becomes visible."
-            ))
-        }
-        
         // Frequency analysis
         if farm.frequency < 2 && touches.count > 10 {
             recommendations.append(FarmRecommendation(

@@ -7,6 +7,34 @@ actor CanonicalCompactCampaignStore {
     enum CacheError: Error { case invalidScope, wrongCampaign, invalidGeometry }
     static let shared = CanonicalCompactCampaignStore()
     private let root: URL
+    private struct FileStamp: Equatable {
+        let size: UInt64
+        let modified: Date
+        let inode: UInt64
+        let device: UInt64
+        init(_ url: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+            modified = attributes[.modificationDate] as? Date ?? .distantPast
+            inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+            device = (attributes[.systemNumber] as? NSNumber)?.uint64Value ?? 0
+        }
+    }
+    private struct WarmIndex {
+        let metadata: URL
+        let metadataStamp: FileStamp
+        let geometry: URL
+        let geometryStamp: FileStamp
+        let index: CanonicalCompactFieldIndex
+    }
+    // One scoped, validated index. A replacement or in-place change to either
+    // file invalidates it; unchanged immutable data need not be decoded twice.
+    private var warmIndex: WarmIndex?
+
+    private func remember(_ index: CanonicalCompactFieldIndex, metadata: URL, geometry: URL) throws {
+        warmIndex = try WarmIndex(metadata: metadata, metadataStamp: FileStamp(metadata),
+            geometry: geometry, geometryStamp: FileStamp(geometry), index: index)
+    }
 
     init(root: URL? = nil) {
         self.root = root ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -18,14 +46,24 @@ actor CanonicalCompactCampaignStore {
         let destination = try file(campaignId: campaignId, userId: userId, workspaceId: workspaceId)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try data.write(to: destination, options: .atomic)
+        try remember(index, metadata: destination, geometry: geometryURL)
         return index
     }
 
     func load(campaignId: String, userId: String, workspaceId: String?, geometryURL: URL? = nil) throws -> CanonicalCompactFieldIndex? {
         let destination = try file(campaignId: campaignId, userId: userId, workspaceId: workspaceId)
         guard FileManager.default.fileExists(atPath: destination.path) else { return nil }
-        return try validatedIndex(data: Data(contentsOf: destination, options: .mappedIfSafe),
+        if let warmIndex, warmIndex.metadata == destination,
+           geometryURL == nil || geometryURL == warmIndex.geometry,
+           try FileStamp(destination) == warmIndex.metadataStamp,
+           try FileStamp(warmIndex.geometry) == warmIndex.geometryStamp {
+            return warmIndex.index
+        }
+        let index = try validatedIndex(data: Data(contentsOf: destination, options: .mappedIfSafe),
             campaignId: campaignId, geometryURL: geometryURL)
+        let geometry = try geometryURL ?? CanonicalTilePackageStore.exactGeometryURL(for: index.campaign.tiles)
+        try remember(index, metadata: destination, geometry: geometry)
+        return index
     }
 
     private func file(campaignId: String, userId: String, workspaceId: String?) throws -> URL {

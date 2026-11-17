@@ -39,20 +39,56 @@ final class AddressLayerVisibilityTests: XCTestCase {
         ])
     }
 
-    func testBaseMapCleanupPreservesCampaignTileNumberLayers() async throws {
+    func testLegacyManualPinsUseRoundLayersAcrossModeChanges() async throws {
         let map = MapView(frame: CGRect(x: 0, y: 0, width: 300, height: 400),
                           mapInitOptions: MapInitOptions(styleURI: nil))
         try await loadStyle(on: map)
-        let mapbox = try XCTUnwrap(map.mapboxMap)
-        try mapbox.addSource(GeoJSONSource(id: "label-test-source"))
-        for id in ["basemap-house-number", "diamond-addresses-numbers", "diamond-buildings-address-numbers", "farm-live-address-numbers"] {
-            try mapbox.addLayer(SymbolLayer(id: id, source: "label-test-source"))
+        let manager = MapLayerManager(mapView: map)
+        manager.includeBuildingsLayer = false
+        manager.setupAddressesLayer()
+        manager.ensureManualPinLayers()
+        for visible in [true, false, true] {
+            manager.setAddressExtrusionVisibility(isVisible: visible)
+            for id in [MapLayerManager.manualPinBaseLayerId, MapLayerManager.manualPinLayerId] {
+                let layer = try map.mapboxMap.layer(withId: id, type: FillExtrusionLayer.self)
+                XCTAssertEqual(layer.visibility, .constant(.none))
+            }
         }
-        MapTheme.hideBaseMapBuildingLayers(on: mapbox)
-        MapTheme.hideBaseMapAddressNumberLayers(on: mapbox)
-        XCTAssertEqual(mapbox.layerProperty(for: "basemap-house-number", property: "visibility").value as? String, "none")
-        for id in ["diamond-addresses-numbers", "diamond-buildings-address-numbers", "farm-live-address-numbers"] {
-            XCTAssertNotEqual(mapbox.layerProperty(for: id, property: "visibility").value as? String, "none")
+        for property in ["fill-extrusion-color", "fill-extrusion-height", "fill-extrusion-base"] {
+            XCTAssertEqual(
+                String(describing: map.mapboxMap.layerProperty(for: MapLayerManager.manualPinBaseLayerId, property: property).value),
+                String(describing: map.mapboxMap.layerProperty(for: MapLayerManager.addressesLayerId, property: property).value))
+        }
+    }
+
+    func testTiledParcelsStayBelowExistingTownhomesAfterInstallAndReload() async throws {
+        let map = MapView(frame: CGRect(x: 0, y: 0, width: 300, height: 400),
+                          mapInitOptions: MapInitOptions(styleURI: nil))
+        try await loadStyle(on: map)
+        let manager = MapLayerManager(mapView: map)
+        manager.setupBuildingsLayer()
+        manager.setupTownhomeStatusLayer()
+        manager.setupParcelsLayer()
+        let manifest = try JSONDecoder().decode(DiamondManifest.self, from: Data("""
+        {"campaign_id":"parcel-order","diamond_mode":true,"geometry_provider":"pmtiles",
+         "parcel_vector_tile_url_template":"https://canonical-tiles.wolfgrid.invalid/parcels/{z}/{x}/{y}.mvt",
+         "parcel_source_layer":"parcels","supports_feature_state":true,
+         "supports_differential_state_sync":false,"supports_rep_scope":false}
+        """.utf8))
+        let provider = VectorTileDiamondGeometryProvider()
+        for _ in 0..<2 {
+            try await provider.installGeometry(for: manifest.campaignId, manifest: manifest,
+                on: map, territoryBoundary: nil)
+            let ids = map.mapboxMap.allLayerIdentifiers.map(\.id)
+            let building = try XCTUnwrap(ids.firstIndex(of: MapLayerManager.buildingsLayerId))
+            let townhome = try XCTUnwrap(ids.firstIndex(of: MapLayerManager.townhomeOverlayLayerId))
+            for parcel in [MapLayerManager.parcelsFillLayerId, MapLayerManager.parcelsLineLayerId,
+                           VectorTileDiamondGeometryProvider.parcelFillLayerId,
+                           VectorTileDiamondGeometryProvider.parcelLineLayerId] {
+                let index = try XCTUnwrap(ids.firstIndex(of: parcel))
+                XCTAssertLessThan(index, building)
+                XCTAssertLessThan(index, townhome)
+            }
         }
     }
 
@@ -96,6 +132,24 @@ final class AddressLayerVisibilityTests: XCTestCase {
         let temporary = try MapLayerManager.temporaryAddressPinGeometry(addresses(1))
         XCTAssertEqual(try JSONSerialization.jsonObject(with: regular) as? NSDictionary,
                        try JSONSerialization.jsonObject(with: temporary) as? NSDictionary)
+    }
+
+
+    func testBaseMapCleanupPreservesCampaignTileNumberLayers() async throws {
+        let map = MapView(frame: CGRect(x: 0, y: 0, width: 300, height: 400),
+                          mapInitOptions: MapInitOptions(styleURI: nil))
+        try await loadStyle(on: map)
+        let mapbox = try XCTUnwrap(map.mapboxMap)
+        try mapbox.addSource(GeoJSONSource(id: "label-test-source"))
+        for id in ["basemap-house-number", "diamond-addresses-numbers", "diamond-buildings-address-numbers", "farm-live-address-numbers"] {
+            try mapbox.addLayer(SymbolLayer(id: id, source: "label-test-source"))
+        }
+        MapTheme.hideBaseMapBuildingLayers(on: mapbox)
+        MapTheme.hideBaseMapAddressNumberLayers(on: mapbox)
+        XCTAssertEqual(mapbox.layerProperty(for: "basemap-house-number", property: "visibility").value as? String, "none")
+        for id in ["diamond-addresses-numbers", "diamond-buildings-address-numbers", "farm-live-address-numbers"] {
+            XCTAssertNotEqual(mapbox.layerProperty(for: id, property: "visibility").value as? String, "none")
+        }
     }
 
     func testBuildingModeSurvivesLateAddressDataAndModeSwitches() async throws {

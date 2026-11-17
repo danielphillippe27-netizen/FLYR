@@ -21,11 +21,12 @@ private struct CommissionHomeSnapshot: Decodable {
 struct FieldSalesCommissionHomeView: View {
     var refreshToken: String?
     var showsHeader = true
+    var showsNote = true
     @ObservedObject private var auth = AuthManager.shared
     @ObservedObject private var context = WorkspaceContext.shared
     var body: some View {
         if let user = auth.user?.id, let workspace = context.workspaceId {
-            CommissionHomeContent(workspace: workspace, refreshToken: refreshToken, showsHeader: showsHeader).id("\(user):\(workspace)")
+            CommissionHomeContent(workspace: workspace, refreshToken: refreshToken, showsHeader: showsHeader, showsNote: showsNote).id("\(user):\(workspace)")
         }
     }
 }
@@ -34,6 +35,7 @@ private struct CommissionHomeContent: View {
     let workspace: UUID
     let refreshToken: String?
     let showsHeader: Bool
+    let showsNote: Bool
     @Environment(\.scenePhase) private var scene
     @State private var data: CommissionHomeSnapshot?
     @State private var error: String?
@@ -53,15 +55,19 @@ private struct CommissionHomeContent: View {
                 else if d.needs_setup == true { Text("Set up Sales in More to see commission.").foregroundStyle(.secondary) }
                 else {
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 18) { ring(d).frame(width: 190, height: 190); sideMetrics(d).frame(width: 110, alignment: .leading) }
-                        VStack(spacing: 24) { ring(d).frame(width: 230, height: 230); sideMetrics(d) }
+                        weeklyProgressRow(d, spacing: 48)
+                        weeklyProgressRow(d, spacing: 32)
+                        VStack(spacing: 32) {
+                            weeklyProgress(d, diameter: 230)
+                            sideMetrics(d)
+                        }
                     }
                     if d.commission_visible != true {
                         Text("Commission visibility is controlled by your workspace manager.").font(.caption).foregroundStyle(.secondary)
                     } else if let missing = d.weekly_missing, missing > 0 {
                         Text("Commission is missing on \(missing) verified \(missing == 1 ? "sale" : "sales"). Shown amounts include only recorded commission.").font(.caption).foregroundStyle(.secondary)
                     }
-                    if let note = d.note { Text(note).font(.caption).foregroundStyle(.secondary) }
+                    if showsNote, let note = d.note { Text(note).font(.caption).foregroundStyle(.secondary) }
                 }
             } else if error == nil { ProgressView("Loading sales…") }
             if let error { Text(error).font(.caption).foregroundStyle(.secondary); Button("Retry sales") { Task { await reload() } } }
@@ -76,6 +82,31 @@ private struct CommissionHomeContent: View {
         if value == "0", (missing ?? 0) > 0 { return "—" }
         return FieldSalesService.money(value, currency: d.currency)
     }
+    private func weeklyProgressRow(_ d: CommissionHomeSnapshot, spacing: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: spacing) {
+            weeklyProgress(d, diameter: 190)
+            sideMetrics(d).frame(width: 110, alignment: .leading).frame(minHeight: 190)
+        }
+    }
+
+    private func weeklyProgress(_ d: CommissionHomeSnapshot, diameter: CGFloat) -> some View {
+        VStack(spacing: 4) {
+            ring(d).frame(width: diameter, height: diameter)
+            if d.commission_visible == true {
+                if let target = d.weekly_target_minor {
+                    Text("Goal: \(FieldSalesService.money(target, currency: d.currency))")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else {
+                    NavigationLink("Set weekly goal") { FieldSalesGoalsView() }
+                        .font(.subheadline.weight(.medium))
+                }
+            }
+        }
+        .frame(width: diameter)
+    }
+
     private func ring(_ d: CommissionHomeSnapshot) -> some View {
         let actual = Double(d.weekly_commission_minor ?? "") ?? 0
         let target = Double(d.weekly_target_minor ?? "") ?? 0
@@ -85,9 +116,7 @@ private struct CommissionHomeContent: View {
             Circle().trim(from: 0, to: progress).stroke(Color.green, style: StrokeStyle(lineWidth: 10, lineCap: .round)).rotationEffect(.degrees(-90))
             VStack(spacing: 9) {
                 Text(amount(d.weekly_commission_minor, d, missing: d.weekly_missing)).font(.system(size: 35, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.55)
-                Text("GROSS COMMISSION").font(.system(size: 10, weight: .medium)).tracking(0.6).foregroundStyle(.secondary)
-                if let target = d.weekly_target_minor { Text("of \(FieldSalesService.money(target, currency: d.currency))").font(.caption).foregroundStyle(.secondary) }
-                else { Text("THIS WEEK").font(.caption2).foregroundStyle(.secondary) }
+                Text("This week").font(.caption).foregroundStyle(.secondary)
             }.padding(20)
         }.padding(6).accessibilityElement(children: .combine)
     }

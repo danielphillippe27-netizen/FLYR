@@ -1,5 +1,6 @@
 import XCTest
 import CoreLocation
+import GRDB
 @testable import WolfGrid
 
 @MainActor
@@ -16,10 +17,11 @@ final class CampaignMapEditingTests: XCTestCase {
             "properties": ["id":id,"gers_id":id,"height":8,"address_ids":addressIDs,"address_count":addressIDs.count,"address_text":id]])
         return try JSONDecoder().decode(BuildingFeature.self, from: data)
     }
-    private func address(_ id: String, x: Double, building: String?, parcel: String?) -> AddressFeature {
-        .init(id: id, geometry: .init(type: "Point", coordinates: .init(point: [x,2])),
+    private func address(_ id: String, x: Double, building: String?, parcel: String?, labelMode: String? = nil, featureId: String? = nil) -> AddressFeature {
+        .init(id: featureId ?? id, geometry: .init(type: "Point", coordinates: .init(point: [x,2])),
             properties: .init(id: id, buildingGersId: building, houseNumber: "12", streetName: "Main St", postalCode: "L1A 1A1",
-                formatted: "12 Main St", source: "municipal", parcelId: parcel, hasBuildingLink: building != nil, hasParcelLink: parcel != nil))
+                formatted: "12 Main St", source: "municipal", parcelId: parcel, hasBuildingLink: building != nil,
+                hasParcelLink: parcel != nil, labelVisibilityMode: labelMode))
     }
     private func fixture() throws -> CampaignMapEditSnapshot {
         .init(buildings: [try building("roof-a", x: 1, addressIDs: [home, unit]), try building("roof-b", x: 21)],
@@ -78,6 +80,37 @@ final class CampaignMapEditingTests: XCTestCase {
         XCTAssertNoThrow(try CampaignMapEdits.validateParcelAssignments([move, swap], state: .init(), addresses: addresses, parcels: lots))
         let state = CampaignMapEditState(features: [CampaignMapItem(.address, other).id: .init(parcelLinkSet: true, parcelId: "lot-b")])
         XCTAssertThrowsError(try CampaignMapEdits.validateParcelAssignments([move], state: state, addresses: [], parcels: []))
+    }
+
+    func testStackingAnAddressOnAnOccupiedBuildingKeepsBothParcelAssignments() throws {
+        let original = try fixture()
+        let change = CampaignMapEditPlanner.stackAddress(addressId: other, buildingId: "roof-a",
+            state: .init(), sourceRevision: nil)
+        try CampaignMapEdits.validateParcelAssignments([change], state: .init(),
+            addresses: original.addresses, parcels: original.parcels)
+
+        let state = CampaignMapEditState().applying([change])
+        let updated = effective(original, state)
+        XCTAssertEqual(Set(updated.buildings[0].properties.addressUUIDs),
+            Set([home, unit, other].compactMap(UUID.init(uuidString:))))
+        XCTAssertEqual(updated.addresses.last?.properties.parcelId, "lot-b")
+        XCTAssertEqual(updated.addresses.first?.properties.parcelId, "lot-a")
+        XCTAssertEqual(updated.addresses.last?.geometry.asPoint, original.addresses.last?.geometry.asPoint)
+    }
+
+    func testRemovingBuildingAndParcelPreservesEveryAddress() throws {
+        let original = try fixture()
+        let items: Set<CampaignMapItem> = [
+            CampaignMapEdits.buildingItem(original.buildings[0]),
+            CampaignMapEdits.parcelItem(original.parcels[0])
+        ]
+        let proposal = try CampaignMapEditPlanner.deletion(items, snapshot: original, state: .init())
+        let edited = effective(original, CampaignMapEditState().applying(proposal.changes))
+
+        XCTAssertEqual(edited.buildings.count, original.buildings.count - 1)
+        XCTAssertEqual(edited.parcels.count, original.parcels.count - 1)
+        XCTAssertEqual(edited.addresses.compactMap(\.id), [home, unit, other])
+        XCTAssertFalse(proposal.changes.contains { $0.kind == .address && $0.value?.hidden == true })
     }
 
     func testBuildingRemovalPreservesAddressesMetadataAndParcelLinks() throws {
@@ -230,6 +263,19 @@ final class CampaignMapEditingTests: XCTestCase {
         XCTAssertFalse(result.buildings[0].properties.addressUUIDs.contains(UUID(uuidString: home)!))
         XCTAssertTrue(result.buildings[1].properties.addressUUIDs.contains(UUID(uuidString: home)!))
     }
+    func testMovedAddressKeepsItsNumberVisibleWithoutAPropertyLink() throws {
+        let original = CampaignMapEditSnapshot(buildings: [],
+            addresses: [address(home, x: 2, building: nil, parcel: nil, labelMode: "hidden")], parcels: [])
+        let item = CampaignMapItem(.address, home)
+        let geometry = MapFeatureGeoJSONGeometry(type: "Point", coordinates: .init(point: [3, 2]))
+        let proposal = try CampaignMapEditPlanner.movement(item, geometry: geometry,
+            deltaLatitude: 0, deltaLongitude: 1, moveLinked: false, snapshot: original, state: .init(), sourceRevision: nil)
+        let moved = try XCTUnwrap(effective(original, CampaignMapEditState().applying(proposal.changes)).addresses.first)
+        XCTAssertEqual(moved.properties.houseNumber, "12")
+        XCTAssertEqual(moved.properties.labelVisibilityMode, "all_modes")
+        XCTAssertEqual(moved.properties.pinPlacement, "address")
+        XCTAssertEqual(moved.geometry.asPoint, [3, 2])
+    }
     func testAmbiguousBuildingsRequireChoiceAndUnlinkedChoiceIsDurable() throws {
         let fixture = try fixture()
         let original = CampaignMapEditSnapshot(buildings: fixture.buildings + [try building("garage",x:27)], addresses:fixture.addresses,parcels:fixture.parcels)
@@ -353,6 +399,73 @@ final class CampaignMapEditingTests: XCTestCase {
         XCTAssertTrue(afterUndo.state(for:"campaign").features.isEmpty)
         XCTAssertEqual(afterUndo.pendingCount("campaign"),0)
     }
+    func testHiddenPinSurvivesOfflineReopenAndRestoreKeepsItsPriorCorrection() throws {
+        let root = try root()
+        let item = CampaignMapItem(.address, home)
+        let source = try fixture()
+        let prior = CampaignMapEditValue(
+            geometry: .init(type: "Point", coordinates: .init(point: [22, 2])),
+            buildingLinkSet: true, buildingId: "roof-b", parcelLinkSet: true)
+        let store = CampaignMapEditStore(root: root, scopeProvider: { $0 }, observeNetwork: false)
+        try store.commit("campaign", title: "Move pin", changes: [.init(item, value: prior)], startSync: false)
+        let hide = try CampaignMapEditPlanner.pinVisibility([item], hidden: true, state: store.state(for: "campaign"))
+        try store.commit("campaign", title: hide.title, changes: hide.changes, startSync: false)
+
+        let reopened = CampaignMapEditStore(root: root, scopeProvider: { $0 }, observeNetwork: false)
+        XCTAssertEqual(reopened.pendingCount("campaign"), 2)
+        XCTAssertFalse(effective(source, reopened.state(for: "campaign")).addresses.contains { $0.id == home })
+        let restore = try CampaignMapEditPlanner.pinVisibility([item], hidden: false, state: reopened.state(for: "campaign"))
+        try reopened.commit("campaign", title: restore.title, changes: restore.changes, startSync: false)
+
+        let restored = CampaignMapEditStore(root: root, scopeProvider: { $0 }, observeNetwork: false)
+        XCTAssertEqual(restored.state(for: "campaign").features[item.id], prior)
+        let pin = try XCTUnwrap(effective(source, restored.state(for: "campaign")).addresses.first { $0.id == home })
+        XCTAssertEqual(pin.geometry.nativeGeometry, prior.geometry?.nativeGeometry)
+        XCTAssertEqual(pin.properties.buildingGersId, "roof-b")
+    }
+
+    func testAddressDeletionAndItsSyncEntryCommitTogether() async throws {
+        let path = try root().appendingPathComponent("field.sqlite").path
+        let db = try DatabaseQueue(path: path)
+        try OfflineMigrations.migrator().migrate(db)
+        let repo = CampaignRepository(dbQueue: db)
+        let campaign = UUID().uuidString
+        let homeID = try XCTUnwrap(UUID(uuidString: home))
+        let target = address(home, x: 2, building: "roof-a", parcel: "lot-a")
+        let neighbor = address(other, x: 3, building: "roof-a", parcel: "lot-b", featureId: home)
+        await repo.upsertAddresses(campaignId: campaign, features: [target, neighbor])
+        let payload = DeleteAddressOutboxPayload(campaignId: campaign, addressId: home,
+                                                baseRevision: nil, occurredAt: nil)
+        let entry = try XCTUnwrap(OutboxRepository.makeEntry(
+            entityType: "address", entityId: home, operation: .deleteAddress, payload: payload))
+        // A failure deleting from the cache must also roll back the sync entry.
+        try await db.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER reject_address_delete BEFORE DELETE ON cached_addresses
+                BEGIN SELECT RAISE(ABORT, 'disk write rejected'); END
+                """)
+        }
+        do {
+            try await repo.deleteAddressAndEnqueue(campaignId: campaign, addressId: homeID, entry: entry)
+            XCTFail("Expected the deletion to fail")
+        } catch {}
+        try await db.write { db in
+            XCTAssertEqual(try OutboxEntry.fetchCount(db), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM cached_addresses"), 2)
+            try db.execute(sql: "DROP TRIGGER reject_address_delete")
+        }
+        try await repo.deleteAddressAndEnqueue(campaignId: campaign, addressId: homeID, entry: entry)
+        let remote = AddressFeatureCollection(type: "FeatureCollection", features: [target, neighbor])
+        let merged = await repo.mergingPendingAddressMutations(campaignId: campaign, into: remote)
+        XCTAssertEqual(merged.features.compactMap(\.properties.id), [other])
+        let reopened = try DatabaseQueue(path: path)
+        try await reopened.read { db in
+            XCTAssertEqual(try OutboxEntry.fetchAll(db).map(\.id), [entry.id])
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT id FROM cached_addresses"),
+                           ["\(campaign.lowercased()):\(other)"])
+        }
+    }
+
     func testDiskFailureDoesNotPublishAnUnsavedEdit() throws {
         let root = try root().appendingPathComponent("file")
         try Data("not a directory".utf8).write(to:root)

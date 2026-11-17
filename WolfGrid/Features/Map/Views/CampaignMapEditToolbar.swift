@@ -12,6 +12,7 @@ struct CampaignMapEditToolbar: View {
     let selectionCount: Int
     let canUndo: Bool
     let canUnlink: Bool
+    let canHidePins: Bool
     let moving: Bool
     let adding: Bool
     let canContinueAdding: Bool
@@ -25,6 +26,8 @@ struct CampaignMapEditToolbar: View {
     let continueAdding: () -> Void
     let unlink: () -> Void
     let delete: () -> Void
+    let hidePins: () -> Void
+    let showHiddenPins: () -> Void
     let undo: () -> Void
     let clear: () -> Void
     let retry: () -> Void
@@ -47,23 +50,21 @@ struct CampaignMapEditToolbar: View {
                         ForEach(CampaignMapSelectionFilter.allCases) { Text($0.rawValue).tag($0) }
                     }
                     if selectionCount > 0 { Button("Clear selection", action: clear) }
+                    if canHidePins { Button("Hide selected pins", systemImage: "eye.slash", action: hidePins) }
+                    Button("Hidden pins", systemImage: "eye", action: showHiddenPins)
+                    if canUnlink { Button("Unlink address from building", systemImage: "link.badge.minus", action: unlink) }
                 } label: { Label("Select", systemImage: "checkmark.circle") }
                 .simultaneousGesture(TapGesture().onEnded { _ in select() })
                 .frame(maxWidth: .infinity, minHeight: 44)
-                if selectionCount > 1 {
-                    tool("Remove", icon: "trash", action: delete)
+                if selectionCount > 1 && canHidePins {
+                    tool("Hide", icon: "eye.slash", action: hidePins)
                 } else {
                     tool("Move", icon: "arrow.up.and.down.and.arrow.left.and.right", active: moving, action: move)
                         .disabled(selectionCount != 1)
                 }
                 tool("Add", icon: "plus", active: adding, action: add)
                 tool("Undo", icon: "arrow.uturn.backward", action: undo).disabled(!canUndo)
-                Menu {
-                    if canUnlink { Button("Unlink address from building", systemImage: "link.badge.minus", action: unlink) }
-                    Button("Remove selected items", systemImage: "trash", role: .destructive, action: delete)
-                        .disabled(selectionCount == 0)
-                } label: { Label("More", systemImage: "ellipsis") }
-                .frame(maxWidth: .infinity, minHeight: 44)
+                tool("Delete", icon: "trash", action: delete).disabled(selectionCount == 0)
             }
             .font(.caption.weight(.semibold))
             .labelStyle(.titleAndIcon)

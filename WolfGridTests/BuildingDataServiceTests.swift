@@ -39,6 +39,24 @@ final class BuildingDataServiceTests: XCTestCase {
             .compactMap { $0.properties.id }, [neighbor.uuidString])
     }
 
+    func testParcelCardLoadsNewDoorBeforeCompactIndexRefreshes() {
+        let original = UUID(), added = UUID(), neighbor = UUID()
+        func row(_ id: UUID, formatted: String) -> AddressFeature {
+            AddressFeature(id: id.uuidString, geometry: .init(type: "Point", coordinates: .init(point: [0, 0])),
+                properties: .init(id: id.uuidString, buildingGersId: "shared-roof", formatted: formatted))
+        }
+        let indexed = row(original, formatted: "125 Cove Road")
+        let saved = row(added, formatted: "127 Cove Road")
+        let other = row(neighbor, formatted: "129 Cove Road")
+        let scope: Set<UUID> = [original, added]
+        let features = BuildingDataService.indexedCardFeatures(ids: scope, lookup: {
+            $0 == original ? indexed : nil
+        }, localFeatures: { [indexed, saved, other] })
+
+        let card = BuildingDataService.scopedCardFeatures(features, ids: scope, state: .init())
+        XCTAssertEqual(Set(card.compactMap { $0.properties.id }), [original.uuidString, added.uuidString])
+    }
+
     func testPendingStopCannotOverrideRealAddressOnSameRoofBeforeCleanupSyncs() {
         let pending = UUID(), native = UUID()
         let rows = [
@@ -808,6 +826,21 @@ final class BuildingDataServiceTests: XCTestCase {
         let deduped = BuildingDataService.deduplicatedAddressesForDisplay(addresses)
 
         XCTAssertEqual(deduped.map(\.houseNumber), ["83", "85"])
+    }
+
+    func testCondoUnitsStayDistinctFromEachOtherAndTheBuildingAddress() throws {
+        let base = UUID(), first = UUID(), second = UUID(), duplicate = UUID()
+        let rows = [(base, "116 Cove Road"), (first, "116 Cove Road Unit 102"),
+                    (second, "116 Cove Road Unit PH1"), (duplicate, "116 COVE RD #102, Bowmanville")]
+        let remote = try rows.map { id, formatted in
+            try makeCampaignAddressResponse(id: id, houseNumber: "116", streetName: "Cove Road", formatted: formatted)
+        }
+        let local = rows.map { id, formatted in
+            makeResolvedAddress(id: id, houseNumber: "116", streetName: "Cove Road", formatted: formatted)
+        }
+
+        XCTAssertEqual(BuildingDataService.deduplicatedAddressesForDisplay(remote).map(\.id), [base, first, second])
+        XCTAssertEqual(BuildingDataService.deduplicatedResolvedAddressesForDisplay(local).map(\.id), [base, first, second])
     }
 
     func testDeduplicatedResolvedAddressesForDisplayCollapsesSameHomeWithDifferentIds() {

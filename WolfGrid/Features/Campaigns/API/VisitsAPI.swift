@@ -276,6 +276,14 @@ final class VisitsAPI {
         farmCycleNumber: Int? = nil,
         forceRefresh: Bool = false
     ) async throws -> [UUID: AddressStatusRow] {
+        if let cycle = farmCycleNumber {
+            if NetworkMonitor.shared.isOnline {
+                let rows = try await remoteFetchStatuses(campaignId: campaignId, farmCycleNumber: cycle)
+                try await campaignRepository.cacheRoundStatuses(campaignId: campaignId, cycle: cycle, rows: rows)
+            }
+            // Round rows never share the lifetime cache or revision comparison.
+            return try await campaignRepository.roundStatuses(campaignId: campaignId, cycle: cycle, requireSnapshot: true)
+        }
         let scope = StatusFetchScope(campaignId: campaignId, farmCycleNumber: farmCycleNumber)
         let shouldBypassCooldownCache = forceRefresh || farmCycleNumber != nil
 
@@ -316,6 +324,13 @@ final class VisitsAPI {
             }
 
             await campaignRepository.upsertStatuses(rows: rows, preserveDirty: true)
+            // A read begun before a newer acknowledgement may return later.
+            let acceptedRows = await campaignRepository.getStatuses(campaignId: campaignId, addressIds: Array(statuses.keys))
+            for (addressId, localRow) in acceptedRows {
+                if let remote = statuses[addressId], localRow.revision > remote.revision {
+                    statuses[addressId] = localRow
+                }
+            }
             let dirtyLocalStatuses = await campaignRepository.getDirtyStatuses(campaignId: campaignId)
             for (addressId, dirtyRow) in dirtyLocalStatuses {
                 statuses[addressId] = dirtyRow
@@ -356,7 +371,9 @@ final class VisitsAPI {
         sessionTargetId: String? = nil,
         sessionEventType: SessionEventType? = nil,
         location: CLLocation? = nil,
-        overrideReason: String? = nil
+        overrideReason: String? = nil,
+        farmExecutionContext: FarmExecutionContext? = nil,
+        undoingMutationId: String? = nil
     ) async throws -> AddressStatusRow? {
         let rows = try await updateTargetStatus(
             addressIds: [addressId],
@@ -367,7 +384,9 @@ final class VisitsAPI {
             sessionTargetId: sessionTargetId,
             sessionEventType: sessionEventType,
             location: location,
-            overrideReason: overrideReason
+            overrideReason: overrideReason,
+            farmExecutionContext: farmExecutionContext,
+            undoingMutationId: undoingMutationId
         )
         return rows.first
     }
@@ -468,7 +487,9 @@ final class VisitsAPI {
         sessionTargetId: String? = nil,
         sessionEventType: SessionEventType? = nil,
         location: CLLocation? = nil,
-        overrideReason: String? = nil
+        overrideReason: String? = nil,
+        farmExecutionContext: FarmExecutionContext? = nil,
+        undoingMutationId: String? = nil
     ) async throws -> [AddressStatusRow] {
         let uniqueAddressIds = deduplicated(addressIds)
         guard !uniqueAddressIds.isEmpty else { return [] }
@@ -476,33 +497,34 @@ final class VisitsAPI {
         let persistenceTrace = PerfTrace.begin("home_status", "persist_and_enqueue")
         defer { persistenceTrace.end(status: "finished") }
         let now = Date()
-        let farmExecutionContext = await MainActor.run { SessionManager.shared.currentFarmExecutionContext }
-        let matchingFarmExecutionContext = farmExecutionContext?.campaignId == campaignId ? farmExecutionContext : nil
+        let activeFarmContext = await MainActor.run { SessionManager.shared.currentFarmExecutionContext }
+        let resolvedFarmContext = farmExecutionContext ?? activeFarmContext
+        let matchingFarmExecutionContext = resolvedFarmContext?.campaignId == campaignId ? resolvedFarmContext : nil
         let databaseTrace = PerfTrace.begin("home_status", "atomic_local_save")
         let localRows: [AddressStatusRow]
         do {
             localRows = try await campaignRepository.updateStatusLocally(
                 addressIds: uniqueAddressIds, campaignId: campaignId, buildingId: sessionTargetId,
                 status: status, notes: notes, occurredAt: now, sessionId: sessionId,
-                farmExecutionContext: matchingFarmExecutionContext
+                farmExecutionContext: matchingFarmExecutionContext, undoingMutationId: undoingMutationId
             ) { baseRevisions in
-            AddressStatusOutboxPayload(
-            campaignId: campaignId.uuidString,
-            addressIds: uniqueAddressIds.map(\.uuidString),
-            buildingId: sessionTargetId,
-            status: status.rawValue,
-            notes: notes,
-            sessionId: sessionId?.uuidString,
-            sessionTargetId: sessionTargetId,
-            sessionEventType: sessionEventType?.rawValue,
-            latitude: location?.coordinate.latitude,
-            longitude: location?.coordinate.longitude,
-            occurredAt: OfflineDateCodec.string(from: now),
-            farmExecutionContext: matchingFarmExecutionContext.map(OfflineFarmExecutionPayload.init(context:)),
-            baseRevisions: baseRevisions,
-            overrideReason: overrideReason
-        )
-
+                AddressStatusOutboxPayload(
+                    campaignId: campaignId.uuidString,
+                    addressIds: uniqueAddressIds.map(\.uuidString),
+                    buildingId: sessionTargetId,
+                    status: status.rawValue,
+                    notes: notes,
+                    sessionId: sessionId?.uuidString,
+                    sessionTargetId: sessionTargetId,
+                    sessionEventType: sessionEventType?.rawValue,
+                    latitude: location?.coordinate.latitude,
+                    longitude: location?.coordinate.longitude,
+                    occurredAt: OfflineDateCodec.string(from: now),
+                    farmExecutionContext: matchingFarmExecutionContext.map(OfflineFarmExecutionPayload.init(context:)),
+                    baseRevisions: baseRevisions,
+                    overrideReason: overrideReason,
+                    undoingMutationId: undoingMutationId
+                )
             }
             databaseTrace.end(status: "committed")
         } catch {
@@ -564,29 +586,13 @@ final class VisitsAPI {
         occurredAt: Date? = nil,
         clientMutationId: String? = nil,
         baseRevisions: [String: Int]? = nil,
-        overrideReason: String? = nil
+        overrideReason: String? = nil,
+        farmExecutionContext: FarmExecutionContext? = nil,
+        undoingMutationId: String? = nil
     ) async throws -> [AddressStatusRow] {
         try await MobileCampaignClientPolicy.shared.assertMutationAllowed()
         let uniqueAddressIds = deduplicated(addressIds)
         guard !uniqueAddressIds.isEmpty else { return [] }
-
-        if uniqueAddressIds.count == 1, let addressId = uniqueAddressIds.first {
-            let row = try await performRemoteSingleStatusUpdate(
-                addressId: addressId,
-                campaignId: campaignId,
-                status: status,
-                notes: notes,
-                sessionId: sessionId,
-                sessionTargetId: sessionTargetId,
-                sessionEventType: sessionEventType,
-                location: location,
-                occurredAt: occurredAt,
-                clientMutationId: clientMutationId,
-                baseRevision: baseRevisions?[addressId.uuidString.lowercased()],
-                overrideReason: overrideReason
-            )
-            return row.map { [$0] } ?? []
-        }
 
         debugLog("📝 [VisitsAPI] Remotely updating target status to \(status.rawValue) for \(uniqueAddressIds.count) addresses")
 
@@ -596,6 +602,25 @@ final class VisitsAPI {
         let resolvedBaseRevisions = baseRevisions ?? Dictionary(uniqueKeysWithValues: uniqueAddressIds.map {
             ($0.uuidString.lowercased(), currentRows[$0]?.revision ?? 0)
         })
+        if let undoingMutationId {
+            let response = try await client.from("address_statuses")
+                .select()
+                .eq("campaign_id", value: campaignId.uuidString)
+                .in("campaign_address_id", values: uniqueAddressIds.map(\.uuidString))
+                .execute()
+            let rows = try JSONDecoder.supabaseDates.decode([AddressStatusRow].self, from: response.data)
+            // A queued edit can be rejected before its Undo reaches the server.
+            // Verify the mutation as well as the revision to distinguish that case.
+            let matches = rows.count == uniqueAddressIds.count && rows.allSatisfy { row in
+                row.lastClientMutationId == resolvedMutationId ||
+                    (row.lastClientMutationId == undoingMutationId &&
+                     row.revision == resolvedBaseRevisions[row.addressId.uuidString.lowercased()])
+            }
+            guard matches else {
+                let canonicalState = rows.first.flatMap { OfflineJSONCodec.encode($0) }
+                throw CampaignMutationClientError.rejected(code: "REVISION_CONFLICT", canonicalStateJSON: canonicalState)
+            }
+        }
         var canonicalParams: [String: AnyCodable] = [
             "p_campaign_id": AnyCodable(campaignId),
             "p_campaign_address_ids": AnyCodable(uniqueAddressIds.map(\.uuidString)),
@@ -603,7 +628,7 @@ final class VisitsAPI {
             "p_notes": AnyCodable(notes ?? ""),
             "p_occurred_at": AnyCodable(occurredAtString),
             "p_client_mutation_id": AnyCodable(resolvedMutationId),
-            "p_base_revisions": AnyCodable(resolvedBaseRevisions),
+            "p_base_revisions": AnyCodable(resolvedBaseRevisions.mapValues { AnyCodable($0) }),
             "p_origin_platform": AnyCodable("ios"),
             "p_client_version": AnyCodable(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"),
             "p_client_build": AnyCodable(Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0),
@@ -623,140 +648,28 @@ final class VisitsAPI {
             canonicalParams["p_lon"] = AnyCodable(location.coordinate.longitude)
         }
 
-        var updatedRows: [AddressStatusRow] = []
-        do {
-            let response = try await client
-                .rpc("v2_record_campaign_target_outcome", params: canonicalParams)
-                .execute()
-            updatedRows = try decodeV2TargetAddressStatusRows(fromRPCResponse: response.data)
-        } catch {
-            let fallbackReasonMissingRPC = isMissingFunction(error, functionName: "v2_record_campaign_target_outcome")
-            let fallbackReasonCampaignIDNotNull = isCampaignIDNotNullViolation(error)
-            guard fallbackReasonMissingRPC || fallbackReasonCampaignIDNotNull else {
-                throw error
+        if let farmExecutionContext {
+            guard farmExecutionContext.campaignId == campaignId else {
+                throw CampaignMutationClientError.rejected(code: "FARM_CONTEXT_REQUIRED", canonicalStateJSON: nil)
             }
-
-            for (index, addressId) in uniqueAddressIds.enumerated() {
-                if let row = try await performRemoteSingleStatusUpdate(
-                    addressId: addressId,
-                    campaignId: campaignId,
-                    status: status,
-                    notes: notes,
-                    sessionId: index == 0 ? sessionId : nil,
-                    sessionTargetId: index == 0 ? sessionTargetId : nil,
-                    sessionEventType: index == 0 ? sessionEventType : nil,
-                    location: index == 0 ? location : nil,
-                    occurredAt: occurredAt,
-                    clientMutationId: "\(resolvedMutationId):\(addressId.uuidString.lowercased())",
-                    baseRevision: resolvedBaseRevisions[addressId.uuidString.lowercased()],
-                    overrideReason: overrideReason
-                ) {
-                    updatedRows.append(row)
-                }
+            try await FarmTouchService.shared.syncPendingSessionTouch(id: farmExecutionContext.touchId)
+            canonicalParams["p_farm_id"] = AnyCodable(farmExecutionContext.farmId)
+            canonicalParams["p_farm_touch_id"] = AnyCodable(farmExecutionContext.touchId)
+        }
+        // Never fall back to separate campaign/farm writes: leave the complete edit queued.
+        do {
+            let response = try await client.rpc("v3_record_field_outcome", params: canonicalParams).execute()
+            let updatedRows = try decodeV2TargetAddressStatusRows(fromRPCResponse: response.data)
+            invalidateStatusCache(campaignId: campaignId)
+            return updatedRows
+        } catch {
+            let message = error.localizedDescription
+            let conflicts = ["FARM_OUTCOME_CONFLICT", "FARM_ADDRESS_LINK_REQUIRED", "FARM_ADDRESS_LINK_MISMATCH",
+                "SESSION_FARM_CONTEXT_MISMATCH", "FARM_TOUCH_MISMATCH", "IDEMPOTENCY_KEY_REUSED"]
+            if let code = conflicts.first(where: { message.contains($0) }) {
+                throw CampaignMutationClientError.rejected(code: code, canonicalStateJSON: nil)
             }
-        }
-
-        invalidateStatusCache(campaignId: campaignId)
-        await campaignRepository.upsertStatuses(rows: updatedRows, preserveDirty: false)
-        cacheStatuses(updatedRows, scope: StatusFetchScope(campaignId: campaignId, farmCycleNumber: nil))
-        return updatedRows
-    }
-
-    private func recordFarmOutcomeIfNeeded(
-        addressId: UUID,
-        campaignId: UUID,
-        status: AddressStatus,
-        notes: String?,
-        sessionId: UUID?,
-        occurredAt: String
-    ) async {
-        guard sessionId != nil else { return }
-
-        let context = await MainActor.run { SessionManager.shared.currentFarmExecutionContext }
-        guard let context,
-              context.campaignId == campaignId else {
-            return
-        }
-
-        do {
-            _ = try await client
-                .rpc(
-                    "record_farm_address_outcome",
-                    params: [
-                        "p_farm_id": AnyCodable(context.farmId),
-                        "p_farm_touch_id": AnyCodable(context.touchId),
-                        "p_campaign_address_id": AnyCodable(addressId),
-                        "p_status": AnyCodable(status.persistedRPCValue),
-                        "p_notes": AnyCodable(notes ?? ""),
-                        "p_occurred_at": AnyCodable(occurredAt)
-                    ]
-                )
-                .execute()
-        } catch {
-            debugLog("⚠️ [VisitsAPI] Failed to record farm address outcome: \(error.localizedDescription)")
-        }
-    }
-
-    func recordFarmAddressOutcome(
-        context: FarmExecutionContext,
-        addressId: UUID,
-        status: AddressStatus,
-        notes: String? = nil,
-        occurredAt: String? = nil
-    ) async {
-        let timestamp = occurredAt ?? ISO8601DateFormatter().string(from: Date())
-        let occurredAtDate = OfflineDateCodec.date(from: timestamp) ?? Date()
-        await FarmOfflineRepository.shared.recordAddressOutcome(
-            context: context,
-            addressId: addressId,
-            status: status,
-            notes: notes,
-            occurredAt: occurredAtDate,
-            dirty: !NetworkMonitor.shared.isOnline
-        )
-
-        guard NetworkMonitor.shared.isOnline else {
-            await outboxRepository.enqueue(
-                entityType: "farm_address_outcome",
-                entityId: "\(context.touchId.uuidString):\(addressId.uuidString)",
-                operation: .recordFarmAddressOutcome,
-                payload: FarmAddressOutcomeOutboxPayload(
-                    farmExecutionContext: OfflineFarmExecutionPayload(context: context),
-                    addressId: addressId.uuidString,
-                    status: status.rawValue,
-                    notes: notes,
-                    occurredAt: timestamp
-                ),
-                dependencyKey: "farm_touch:\(context.touchId.uuidString.lowercased())"
-            )
-            return
-        }
-
-        do {
-            try await performRemoteRecordFarmAddressOutcome(
-                context: context,
-                addressId: addressId,
-                status: status,
-                notes: notes,
-                occurredAt: timestamp
-            )
-            await FarmOfflineRepository.shared.markAddressOutcomeSynced(context: context, addressId: addressId)
-            invalidateStatusCache(campaignId: context.campaignId)
-        } catch {
-            debugLog("⚠️ [VisitsAPI] Failed to record explicit farm address outcome: \(error.localizedDescription)")
-            await outboxRepository.enqueue(
-                entityType: "farm_address_outcome",
-                entityId: "\(context.touchId.uuidString):\(addressId.uuidString)",
-                operation: .recordFarmAddressOutcome,
-                payload: FarmAddressOutcomeOutboxPayload(
-                    farmExecutionContext: OfflineFarmExecutionPayload(context: context),
-                    addressId: addressId.uuidString,
-                    status: status.rawValue,
-                    notes: notes,
-                    occurredAt: timestamp
-                ),
-                dependencyKey: "farm_touch:\(context.touchId.uuidString.lowercased())"
-            )
+            throw error
         }
     }
 
@@ -1039,16 +952,31 @@ final class VisitsAPI {
         farmCycleNumber: Int?
     ) async throws -> [AddressStatusRow] {
         if let farmCycleNumber {
-            let response = try await client
-                .rpc(
-                    "rpc_get_campaign_address_status_rows_for_farm_cycle",
-                    params: [
-                        "p_campaign_id": AnyCodable(campaignId.uuidString),
-                        "p_cycle_number": AnyCodable(farmCycleNumber)
-                    ]
-                )
-                .execute()
-            return try JSONDecoder.supabaseDates.decode([AddressStatusRow].self, from: response.data)
+            var rows: [AddressStatusRow] = []
+            var offset = 0
+            while true {
+                let response = try await client.rpc("rpc_get_campaign_address_status_rows_for_farm_cycle", params: [
+                    "p_campaign_id": AnyCodable(campaignId.uuidString), "p_cycle_number": AnyCodable(farmCycleNumber)
+                ]).range(from: offset, to: offset + 999).execute()
+                let page = try JSONDecoder.supabaseDates.decode([AddressStatusRow].self, from: response.data)
+                rows.append(contentsOf: page)
+                if page.count < 1000 { break }
+                offset += page.count
+            }
+            var doNotKnock: [AddressStatusRow] = []
+            offset = 0
+            while true {
+                let response = try await client.from("address_statuses").select()
+                    .eq("campaign_id", value: campaignId.uuidString).eq("status", value: "do_not_knock")
+                    .order("id").range(from: offset, to: offset + 999).execute()
+                let page = try JSONDecoder.supabaseDates.decode([AddressStatusRow].self, from: response.data)
+                doNotKnock.append(contentsOf: page)
+                if page.count < 1000 { break }
+                offset += page.count
+            }
+            let protectedIds = Set(doNotKnock.map(\.addressId))
+            rows.removeAll { protectedIds.contains($0.addressId) }
+            return rows + doNotKnock
         }
 
         let response = try await client
@@ -1066,99 +994,7 @@ final class VisitsAPI {
         return try JSONDecoder.supabaseDates.decode([AddressStatusRow].self, from: response.data)
     }
 
-    private func performRemoteSingleStatusUpdate(
-        addressId: UUID,
-        campaignId: UUID,
-        status: AddressStatus,
-        notes: String? = nil,
-        sessionId: UUID? = nil,
-        sessionTargetId: String? = nil,
-        sessionEventType: SessionEventType? = nil,
-        location: CLLocation? = nil,
-        occurredAt: Date? = nil,
-        clientMutationId: String? = nil,
-        baseRevision: Int? = nil,
-        overrideReason: String? = nil
-    ) async throws -> AddressStatusRow? {
-        debugLog("📝 [VisitsAPI] Remotely updating status to \(status.rawValue)")
 
-        let occurredAtString = ISO8601DateFormatter().string(from: occurredAt ?? Date())
-        let resolvedMutationId = clientMutationId ?? UUID().uuidString
-        let currentRevision: Int
-        if let baseRevision {
-            currentRevision = baseRevision
-        } else {
-            currentRevision = await campaignRepository.getStatuses(campaignId: campaignId, addressIds: [addressId])[addressId]?.revision ?? 0
-        }
-        var canonicalParams: [String: AnyCodable] = [
-            "p_campaign_id": AnyCodable(campaignId),
-            "p_campaign_address_id": AnyCodable(addressId),
-            "p_status": AnyCodable(status.persistedRPCValue),
-            "p_notes": AnyCodable(notes ?? ""),
-            "p_occurred_at": AnyCodable(occurredAtString),
-            "p_client_mutation_id": AnyCodable(resolvedMutationId),
-            "p_base_revision": AnyCodable(currentRevision),
-            "p_origin_platform": AnyCodable("ios"),
-            "p_client_version": AnyCodable(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"),
-            "p_client_build": AnyCodable(Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0),
-            "p_override_reason": AnyCodable(overrideReason ?? "")
-        ]
-        if let sessionId {
-            canonicalParams["p_session_id"] = AnyCodable(sessionId)
-        }
-        if let sessionTargetId, !sessionTargetId.isEmpty {
-            canonicalParams["p_session_target_id"] = AnyCodable(sessionTargetId)
-        }
-        if let sessionEventType {
-            canonicalParams["p_session_event_type"] = AnyCodable(sessionEventType.rawValue)
-        }
-        if let location {
-            canonicalParams["p_lat"] = AnyCodable(location.coordinate.latitude)
-            canonicalParams["p_lon"] = AnyCodable(location.coordinate.longitude)
-        }
-
-        var updatedRow: AddressStatusRow?
-        do {
-            let response = try await client
-                .rpc("v2_record_campaign_address_outcome", params: canonicalParams)
-                .execute()
-            updatedRow = try decodeV2AddressStatusRow(fromRPCResponse: response.data)
-        } catch {
-            let fallbackReasonMissingRPC = isMissingFunction(error, functionName: "v2_record_campaign_address_outcome")
-            let fallbackReasonCampaignIDNotNull = isCampaignIDNotNullViolation(error)
-            guard fallbackReasonMissingRPC || fallbackReasonCampaignIDNotNull else {
-                throw error
-            }
-
-            let fallbackParams: [String: AnyCodable] = [
-                "p_address_id": AnyCodable(addressId),
-                "p_campaign_id": AnyCodable(campaignId),
-                "p_status": AnyCodable(status.persistedRPCValue),
-                "p_notes": AnyCodable(notes ?? ""),
-                "p_last_visited_at": AnyCodable(occurredAtString)
-            ]
-
-            _ = try await client
-                .rpc("upsert_address_status", params: fallbackParams)
-                .execute()
-
-            try await syncVisitedFlag(addressId: addressId, status: status)
-        }
-
-        invalidateStatusCache(campaignId: campaignId)
-        await recordFarmOutcomeIfNeeded(
-            addressId: addressId,
-            campaignId: campaignId,
-            status: status,
-            notes: notes,
-            sessionId: sessionId,
-            occurredAt: occurredAtString
-        )
-        if let updatedRow {
-            await campaignRepository.upsertStatuses(rows: [updatedRow], preserveDirty: false)
-        }
-        return updatedRow
-    }
 }
 
 // Shared coverage is read separately from campaign-local status and revisions.

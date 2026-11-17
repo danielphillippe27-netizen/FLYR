@@ -2,86 +2,96 @@ import SwiftUI
 
 // MARK: - Primary Button Style
 struct PrimaryButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) var reduceMotion
-    
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.label)
             .foregroundColor(.white)
             .padding(.vertical, 12)
             .padding(.horizontal, 24)
+            .frame(minWidth: 44, minHeight: 44)
             .background(Color.accent)
             .cornerRadius(6) // 4-6pt radii per spec
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-            .opacity(configuration.isPressed ? 0.8 : 1.0)
-            .animation(reduceMotion ? .reducedMotion : .microInteraction, value: configuration.isPressed)
-            .simultaneousGesture(TapGesture().onEnded {
-                HapticManager.lightImpact()
-            })
+            .modifier(ButtonPressFeedback(
+                isPressed: configuration.isPressed,
+                pressedOpacity: 0.8
+            ))
     }
 }
 
 // MARK: - Secondary Button Style
 struct SecondaryButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) var reduceMotion
-    
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.label)
             .foregroundColor(.accent)
             .padding(.vertical, 12)
             .padding(.horizontal, 24)
+            .frame(minWidth: 44, minHeight: 44)
             .background(Color.clear)
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
                     .stroke(Color.accent, lineWidth: 2)
             )
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-            .opacity(configuration.isPressed ? 0.8 : 1.0)
-            .animation(reduceMotion ? .reducedMotion : .microInteraction, value: configuration.isPressed)
-            .simultaneousGesture(TapGesture().onEnded {
-                HapticManager.lightImpact()
-            })
+            .modifier(ButtonPressFeedback(
+                isPressed: configuration.isPressed,
+                pressedOpacity: 0.8
+            ))
     }
 }
 
 // MARK: - Destructive Button Style
 struct DestructiveButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) var reduceMotion
-    
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.label)
             .foregroundColor(.white)
             .padding(.vertical, 12)
             .padding(.horizontal, 24)
+            .frame(minWidth: 44, minHeight: 44)
             .background(Color.error)
             .cornerRadius(6)
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-            .opacity(configuration.isPressed ? 0.8 : 1.0)
-            .animation(reduceMotion ? .reducedMotion : .microInteraction, value: configuration.isPressed)
-            .simultaneousGesture(TapGesture().onEnded {
-                HapticManager.lightImpact()
-            })
+            .modifier(ButtonPressFeedback(
+                isPressed: configuration.isPressed,
+                pressedOpacity: 0.8
+            ))
     }
 }
 
 // MARK: - Ghost Button Style (minimal, text-only)
 struct GhostButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) var reduceMotion
-    
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.label)
             .foregroundColor(.accent)
             .padding(.vertical, 8)
             .padding(.horizontal, 16)
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-            .opacity(configuration.isPressed ? 0.6 : 1.0)
-            .animation(reduceMotion ? .reducedMotion : .microInteraction, value: configuration.isPressed)
-            .simultaneousGesture(TapGesture().onEnded {
+            .frame(minWidth: 44, minHeight: 44)
+            .modifier(ButtonPressFeedback(
+                isPressed: configuration.isPressed,
+                pressedOpacity: 0.6
+            ))
+    }
+}
+
+// Shared feedback keeps all four styles consistent without changing their actions.
+private struct ButtonPressFeedback: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    let isPressed: Bool
+    let pressedOpacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .scaleEffect(isEnabled && isPressed && !reduceMotion ? 0.95 : 1)
+            .opacity(isEnabled ? (isPressed ? pressedOpacity : 1) : 0.5)
+            .animation(reduceMotion ? nil : .microInteraction, value: isPressed)
+            // Observe the native press instead of adding a competing tap recognizer.
+            .onChange(of: isPressed) { _, pressed in
+                guard pressed, isEnabled else { return }
                 HapticManager.lightImpact()
-            })
+            }
     }
 }
 

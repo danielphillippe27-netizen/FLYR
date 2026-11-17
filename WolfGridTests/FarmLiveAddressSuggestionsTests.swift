@@ -5,6 +5,37 @@ import CoreLocation
 
 @MainActor
 final class FarmLiveAddressSuggestionsTests: XCTestCase {
+    func testSpatialQueriesMatchFullScanIncludingEdgesAndOversizedShapes() throws {
+        let boxes: [SessionMapBounds?] = (0..<10_000).map { index in
+            let x = -79 + Double(index % 100) * 0.001
+            let y = 43 + Double(index / 100) * 0.001
+            return SessionMapBounds(west: x, south: y, east: x + 0.001, north: y + 0.001)
+        } + [SessionMapBounds(west: -100, south: 20, east: 0, north: 60), nil]
+        let index = SessionMapSpatialIndex(Array(boxes.indices)) { boxes[$0] }
+        let queries = [
+            try XCTUnwrap(SessionMapBounds(west: -78.95, south: 43.05, east: -78.949, north: 43.051)),
+            try XCTUnwrap(SessionMapBounds(west: -180, south: -90, east: 180, north: 90)),
+            try XCTUnwrap(SessionMapBounds(west: 0, south: 0, east: 0, north: 0))
+        ]
+        for query in queries {
+            XCTAssertEqual(index.matching(query), boxes.indices.filter { boxes[$0]?.intersects(query) != false })
+        }
+    }
+
+    func testNearbySearchBoundsIncludeEveryPointWithinExactRadius() throws {
+        for origin in [CLLocation(latitude: 43.9, longitude: -78.8), CLLocation(latitude: 89.99, longitude: 179.9999)] {
+            let bounds = try XCTUnwrap(SessionMapBounds.around(origin.coordinate, meters: 25))
+            let coordinates = (0..<100).map { value in
+                CLLocationCoordinate2D(latitude: min(90, origin.coordinate.latitude + Double(value - 50) * 0.00001),
+                    longitude: origin.coordinate.longitude + Double(value - 50) * 0.000001)
+            }.filter(CLLocationCoordinate2DIsValid)
+            for point in coordinates where origin.distance(from: CLLocation(latitude: point.latitude, longitude: point.longitude)) <= 25 {
+                XCTAssertTrue(bounds.contains(try XCTUnwrap(SessionMapBounds.around(point, meters: 0))))
+            }
+        }
+        XCTAssertNil(SessionMapBounds.around(.init(latitude: .nan, longitude: 0), meters: 1))
+    }
+
     private func geometry(_ x: Double = -78.8, _ y: Double = 43.9, width: Double = 0.001) -> MapFeatureGeoJSONGeometry {
         .init(type: "Polygon", coordinates: .init(polygon: [[[x,y],[x+width,y],[x+width,y+width],[x,y+width],[x,y]]]))
     }
@@ -23,8 +54,8 @@ final class FarmLiveAddressSuggestionsTests: XCTestCase {
         .init(id:"parcel:parcel-a", parcelId:"parcel-a", buildingId:nil, geometry:geometry(),
               coordinate:.init(latitude:43.9005,longitude:-78.7995))
     }
-    private func payload(accuracy: String = "rooftop", longitude: Double = -78.7995, number: String = "12") throws -> Data {
-        try JSONSerialization.data(withJSONObject: ["features":[["geometry":["type":"Point","coordinates":[longitude,43.9005]],
+    private func payload(accuracy: String = "rooftop", longitude: Double = -78.7995, latitude: Double = 43.9005, number: String = "12") throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["features":[["geometry":["type":"Point","coordinates":[longitude,latitude]],
             "properties":["coordinates":["accuracy":accuracy], "context":["address":["address_number":number,"street_name":"Main Street"],
             "region":["region_code":"ON"],"country":["country_code":"CA"]]]]]])
     }
@@ -356,6 +387,49 @@ final class FarmLiveAddressSuggestionsTests: XCTestCase {
         XCTAssertEqual(MapLayerManager.changedParcelLinkIDs(previous: old, next: farm), ["parcel-7", "new"])
     }
 
+    func testBackgroundParcelLinkIndexPreservesAllAliasesAndDeduplicatesAddressMembership() {
+        let address = UUID()
+        let feature = ParcelFeature(id: "tile-lot", geometry: geometry(),
+            properties: .init(id: "campaign-lot", parcelId: "primary-lot", externalId: "external-lot",
+                              source: "municipal", areaSqm: 300,
+                              addressIds: [address.uuidString, address.uuidString]))
+        let links = SessionMapParcelLinkIndex.make(parcels: [feature], addresses: [])
+        XCTAssertEqual(links[address.uuidString.lowercased()], ["primary-lot", "external-lot", "tile-lot", "campaign-lot"])
+        XCTAssertTrue(SessionMapParcelLinkIndex.make(parcels: [], addresses: []).isEmpty)
+    }
+
+    func testBackgroundAutoCompleteTargetsPreserveAmbiguityAndAddressMembership() throws {
+        let first = UUID(), second = UUID()
+        let parcel = ParcelFeature(id: "lot", geometry: geometry(),
+            properties: .init(id: "lot", parcelId: "lot", externalId: nil,
+                              source: "municipal", areaSqm: 300, addressIds: [first.uuidString]))
+        func target(_ id: String) -> ResolvedCampaignTarget {
+            .init(id: id, label: id, coordinate: .init(latitude: 43.9, longitude: -78.8),
+                  addressId: nil, buildingId: "roof", houseNumber: nil, streetName: nil)
+        }
+        let resolved = SessionMapParcelLinkIndex.autoCompleteTargets(parcels: [parcel], index: nil,
+            targets: [target("one")], addressIdsByTargetId: ["one": [first, second, first]],
+            buildingIdsByTargetId: ["one": "roof"])
+        let result = try XCTUnwrap(resolved.first)
+        XCTAssertEqual(result.targetId, "one")
+        XCTAssertEqual(Set(result.addressIds), [first, second])
+        XCTAssertEqual(result.buildingId, "roof")
+        XCTAssertTrue(SessionMapParcelLinkIndex.autoCompleteTargets(parcels: [parcel], index: nil,
+            targets: [target("one"), target("two")], addressIdsByTargetId: ["one": [first], "two": [first]],
+            buildingIdsByTargetId: [:]).isEmpty)
+    }
+
+    func testInitialParcelLinksDoNotWriteThousandsOfDefaultFeatureStates() {
+        let farm = Dictionary(uniqueKeysWithValues: (0..<14_000).map { ("address-\($0)", ["parcel-\($0)"]) })
+        XCTAssertTrue(MapLayerManager.parcelLinkIDsRequiringReset(previous: [:], next: farm, selected: []).isEmpty)
+        XCTAssertEqual(MapLayerManager.parcelLinkIDsRequiringReset(previous: [:], next: farm,
+                                                                   selected: ["parcel-7"]), ["parcel-7"])
+        let old = ["a": ["old", "shared"], "b": ["shared"]]
+        let next = ["a": ["new"], "b": ["shared"]]
+        XCTAssertEqual(MapLayerManager.parcelLinkIDsRequiringReset(previous: old, next: next, selected: []),
+                       ["old", "shared"])
+    }
+
     func testCanonicalReplacementFilterScalesWithCorrectionsInsteadOfFarmSize() throws {
         let expression = VectorTileDiamondGeometryProvider.canonicalAddressIdentityFilter(included: nil, excluded: ["replaced-1", "replaced-2"])
         let data = try JSONEncoder().encode(expression)
@@ -402,6 +476,71 @@ final class FarmLiveAddressSuggestionsTests: XCTestCase {
         XCTAssertFalse(cache.advance(from: "old", to: "stale", replacements: ["addresses": [9]]))
         let stillCurrent: [Int]? = cache.cachedValue(for: "addresses", key: "new")
         XCTAssertEqual(stillCurrent, [2, 3])
+    }
+
+    func testFrameProbeExcludesIdleTimeAndReportsInteractionHitches() throws {
+        var probe = SessionMapFrameProbe()
+        probe.recordFrame(at: 1, interacting: true)
+        probe.recordFrame(at: 1.016, interacting: true)
+        probe.recordFrame(at: 1.116, interacting: true)
+        probe.recordFrame(at: 20, interacting: false)
+        probe.recordFrame(at: 30, interacting: true)
+        probe.recordFrame(at: 30.016, interacting: true)
+        let sample = try XCTUnwrap(probe.finish())
+        XCTAssertEqual(sample.frames, 3)
+        XCTAssertEqual(sample.slowFrames, 1)
+        XCTAssertEqual(sample.maximumGapMilliseconds, 100, accuracy: 0.001)
+        XCTAssertNil(probe.finish())
+    }
+
+    func testPreparationCacheDistinguishesMissingEntryFromCachedNil() {
+        let cache = SessionMapPreparationCache()
+        var computations = 0
+        cache.withSnapshot {
+            for _ in 0..<2 {
+                let value: String? = cache.value(for: "missing") {
+                    computations += 1
+                    return nil
+                }
+                XCTAssertNil(value)
+            }
+        }
+        XCTAssertEqual(computations, 1)
+    }
+
+    func testInteractionGateWaitsForLastCameraOrTapEvent() {
+        var gate = SessionMapInteractionGate()
+        XCTAssertTrue(gate.allowsBackgroundWork(at: 100))
+        gate.recordInteraction(at: 100)
+        XCTAssertFalse(gate.allowsBackgroundWork(at: 100.2))
+        gate.recordInteraction(at: 100.3)
+        XCTAssertFalse(gate.allowsBackgroundWork(at: 100.5))
+        XCTAssertTrue(gate.allowsBackgroundWork(at: 100.7))
+        XCTAssertFalse(gate.allowsMaintenance(at: 101.5))
+        gate.recordInteraction(at: 102)
+        XCTAssertFalse(gate.allowsMaintenance(at: 103.9))
+        XCTAssertTrue(gate.allowsMaintenance(at: 104.1))
+    }
+
+    func testPreparationKeyComputedOnceAcrossNestedHomeLookupsAndInvalidatedNextPass() {
+        let cache = SessionMapPreparationCache()
+        var computations = 0
+        func key() -> String? {
+            cache.value(for: "stableGeometryCacheKey") {
+                computations += 1
+                return "revision-\(computations)" as String?
+            }
+        }
+        var matched = 0
+        cache.withSnapshot {
+            for _ in 0..<10_000 {
+                cache.withSnapshot { if key() == "revision-1" { matched += 1 } }
+            }
+        }
+        XCTAssertEqual(matched, 10_000)
+        XCTAssertEqual(computations, 1)
+        cache.withSnapshot { XCTAssertEqual(key(), "revision-2") }
+        XCTAssertEqual(computations, 2)
     }
 
     func testPreparationPaddingScalesToVisibleArea() {
@@ -485,6 +624,38 @@ final class FarmLiveAddressSuggestionsTests: XCTestCase {
         XCTAssertEqual(matches.first?.target.parcelId, "parcel-a")
     }
 
+    func testParcelFreeRoofMatchesTheSavedStreetPinAndOnlyShowsItAfterLinking() throws {
+        let roof = try building()
+        let id = UUID()
+        let streetPin = AddressFeature(id: id.uuidString,
+            geometry: .init(type: "Point", coordinates: .init(point: [-78.7995, 43.9005])),
+            properties: .init(id: id.uuidString, houseNumber: "12", streetName: "Main Street"))
+        let wrongStreet = AddressFeature(id: UUID().uuidString, geometry: streetPin.geometry,
+            properties: .init(houseNumber: "12", streetName: "Oak Street"))
+        let pins = [streetPin, wrongStreet]
+        let target = try XCTUnwrap(FarmLiveAddressGeometry.targets(parcels: [], buildings: [roof], addresses: pins).first)
+        XCTAssertNil(target.parcelId)
+        XCTAssertFalse(target.showsTemporaryPin)
+        let estimate = try XCTUnwrap(FarmLiveAddressGeometry.candidate(
+            data: payload(longitude: -78.7997, latitude: 43.9003), target: target))
+
+        let index = FarmLiveMatchIndex(addresses: pins, buildings: [roof])
+        let candidates = [(target, estimate)]
+        let placements = index.placements(candidates: candidates, visibleEntries: index.shortlist(candidates))
+        XCTAssertEqual(placements.map(\.addressID), [id])
+        XCTAssertTrue(FarmLiveAddressGeometry.linkedPins(pins, buildings: [roof]).isEmpty)
+        let rendered = FarmLiveAddressGeometry.linkedPins(index.renderFeatures(for: placements) + [wrongStreet], buildings: [roof])
+        XCTAssertEqual(rendered.map(\.id), [id.uuidString])
+        XCTAssertEqual(rendered.first?.properties.buildingGersId, target.buildingId)
+
+        let occupantID = UUID()
+        let occupant = AddressFeature(id: occupantID.uuidString, geometry: streetPin.geometry,
+            properties: .init(id: occupantID.uuidString, buildingGersId: target.buildingId,
+                houseNumber: "14", streetName: "Main Street"))
+        let occupied = FarmLiveMatchIndex(addresses: pins + [occupant], buildings: [roof])
+        XCTAssertTrue(occupied.placements(candidates: candidates, visibleEntries: occupied.shortlist(candidates)).isEmpty)
+    }
+
     func testNearbyAddressMatchesEvenWhenItsPointIsOffscreen() throws {
         let candidate = try XCTUnwrap(FarmLiveAddressGeometry.candidate(data: payload(), target: target()))
         let id = UUID()
@@ -553,11 +724,11 @@ final class FarmLiveAddressSuggestionsTests: XCTestCase {
         print("FARM_INDEX 14000 addresses, 100 matches: \(Date().timeIntervalSince(start) * 1000) ms")
     }
 
-    func testStreetPointCanUseUniqueNearestPropertyButNeverNeighbourOrTie() throws {
+    func testOutsidePropertyResultIsNeverForcedOntoNearestProperty() throws {
         let lot = parcel()
         let streetPayload = try payload(longitude: -78.80005)
         let context = FarmLiveAddressAssociation(parcels: [lot], buildings: [])
-        XCTAssertNotNil(try FarmLiveAddressGeometry.candidate(data: streetPayload, target: target(), association: context))
+        XCTAssertNil(try FarmLiveAddressGeometry.candidate(data: streetPayload, target: target(), association: context))
         XCTAssertNil(try FarmLiveAddressGeometry.candidate(data: streetPayload, target: target()))
         func neighbour(_ x: Double) -> ParcelFeature {
             .init(id: "neighbour", geometry: geometry(x, 43.9),
@@ -846,6 +1017,22 @@ final class FarmLiveAddressSuggestionsTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(requestedPoint).longitude, query.longitude)
         XCTAssertEqual(result.coordinate.latitude, base.coordinate.latitude)
         XCTAssertEqual(result.coordinate.longitude, base.coordinate.longitude)
+    }
+
+    func testOfflineTapReusesOnlySessionResultsWithoutStartingLookup() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FarmSuggestionURLProtocol.self]
+        FarmSuggestionURLProtocol.handler = { _ in try! self.payload() }
+        let service = FarmLiveAddressSuggestions(session: URLSession(configuration: configuration))
+        defer { service.close() }
+        let missing = await service.resolve(target(), online: false)
+        XCTAssertNil(missing)
+        XCTAssertEqual(service.requestCount, 0)
+        let found = await service.resolve(target())
+        XCTAssertNotNil(found)
+        let retained = await service.resolve(target(), online: false)
+        XCTAssertEqual(retained?.houseNumber, found?.houseNumber)
+        XCTAssertEqual(service.requestCount, 1)
     }
 
     func testSessionCoalescesLookupsAndClearRemovesResults() async throws {

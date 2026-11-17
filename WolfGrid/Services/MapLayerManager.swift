@@ -102,23 +102,20 @@ final class MapLayerManager {
     /// footprints visible there so they do not appear to vanish after first paint.
     private static let buildingLayerMinZoom: Double = 10.0
     /// House numbers are only readable at close range; keep them out of overview zooms.
-    private static let addressNumbersLayerMinZoom: Double = 16.0
+    private static let addressNumbersLayerMinZoom = PropertyAddressLabelPolicy.minimumZoom
     private static let addressHouseIconImageId = "campaign-address-house-emblem"
-    private static let manualPinBaseModelId = "wolfgrid-push-pin-base-v7"
-    private static let manualPinTopModelId = "wolfgrid-push-pin-top-v7"
-    // Use the same 5.2 m reference as houses: 0.7 for pins versus 0.6 for houses.
-    static let manualPinRenderedHeight: Double = defaultBuildingExtrusionHeight * 0.7
-    private static let manualPinModelScale: Double = manualPinRenderedHeight / manualPinUnscaledHeight
-    private static let manualPinUnscaledHeight: Double = 5.15
+    // Legacy manual-pin identity remains useful for editing and placement, but
+    // every address now uses the standard round marker dimensions.
+    static let manualPinRenderedHeight: Double = addressMarkerExtrusionHeight
 
     /// Minimum rendered building height, reduced by 35% from the previous 8 m floor.
-    static let defaultBuildingExtrusionHeight: Double = 5.2
+    nonisolated static let defaultBuildingExtrusionHeight: Double = 5.2
     static let maximumBuildingExtrusionHeight: Double = 14.0
-    private static let buildingExtrusionHeightScale: Double = 0.6
+    private nonisolated static let buildingExtrusionHeightScale: Double = 0.6
     private static let selectedBuildingHeightScale: Double = 1.0
-    private static let townhomeOverlayHeightLift: Double = 0.08
-    private static let townhomeOverlayPlateThickness: Double = 0.045
-    private static let townhomeDividerLineLift: Double = 0.04
+    private nonisolated static let townhomeOverlayHeightLift: Double = 0.08
+    private nonisolated static let townhomeOverlayPlateThickness: Double = 0.045
+    private nonisolated static let townhomeDividerLineLift: Double = 0.04
     private static let townhomeOverlayMinimumUnitCount = 2
     private static let addressMarkerExtrusionHeight: Double = 5.5
     private static let addressNumberRoofClearance: Double = 1.35
@@ -310,7 +307,7 @@ final class MapLayerManager {
         Exp(.all) {
             Exp(.eq) {
                 Exp(.geometryType)
-                "Point"
+                "Polygon"
             }
             Self.manualPinMarkerExpression
         }
@@ -476,110 +473,6 @@ final class MapLayerManager {
         return formatted == "pinned home" || formatted?.hasPrefix("pinned home ") == true
     }
 
-    private static var manualPinModelColorExpression: Exp {
-        Exp(.switchCase) {
-            Exp(.eq) { Self.layerStatusExpression; "do_not_knock" }
-            MapStatusColor.doNotKnock
-            Self.isTeammateOwnedExpression
-            MapStatusColor.teammateTouched
-
-            Self.digitallyEngagedExpression
-            MapStatusColor.qrScanned
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "hot"
-            }
-            MapStatusColor.conversations
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "conversation"
-            }
-            MapStatusColor.conversations
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "talked"
-            }
-            MapStatusColor.conversations
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "lead"
-            }
-            MapStatusColor.lead
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "hot_lead"
-            }
-            MapStatusColor.lead
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "appointment"
-            }
-            MapStatusColor.hotLead
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "future_seller"
-            }
-            MapStatusColor.hotLead
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "follow_up"
-            }
-            MapStatusColor.hotLead
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "flyer_unvisited"
-            }
-            MapStatusColor.flyerUntouched
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "do_not_knock"
-            }
-            MapStatusColor.doNotKnock
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "no_answer"
-            }
-            MapStatusColor.noOneHome
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "pending_visited"
-            }
-            MapStatusColor.pendingVisited
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "visited"
-            }
-            MapStatusColor.touched
-
-            Exp(.eq) {
-                Self.layerStatusExpression
-                "delivered"
-            }
-            MapStatusColor.touched
-
-            MapStatusColor.flyerUntouched
-        }
-    }
-
-    private static func manualPinModelURL(resourceName: String) -> URL? {
-        Bundle.main.url(forResource: resourceName, withExtension: "glb", subdirectory: "MapAssets")
-            ?? Bundle.main.url(forResource: resourceName, withExtension: "glb", subdirectory: "Resources/MapAssets")
-            ?? Bundle.main.url(forResource: resourceName, withExtension: "glb")
-    }
-
     private static var isSelectedUnvisitedSegmentExpression: Exp {
         return Exp(.all) {
             Self.isSelectedExpression
@@ -597,7 +490,7 @@ final class MapLayerManager {
 
     static var selectedBuildingExtrusionHeightExpression: Exp {
         Exp(.switchCase) {
-            Self.isSelectedExpression
+            Self.isSelectedHighlightVisibleExpression
             Exp(.product) {
                 Self.buildingExtrusionHeightExpression
                 Self.selectedBuildingHeightScale
@@ -608,12 +501,18 @@ final class MapLayerManager {
 
     static var buildingFillColorExpression: Exp {
         Exp(.switchCase) {
+            // Unit overlays own their status; uncovered roof remains neutral.
+            Self.hasTownhomeOverlayExpression
+            MapStatusColor.townhomeBase
             Exp(.eq) { Self.layerStatusExpression; "do_not_knock" }
             MapStatusColor.doNotKnock
             Self.isTeammateOwnedExpression
             MapStatusColor.teammateTouched
 
-            Self.isSelectedHighlightVisibleExpression
+            Exp(.all) {
+                Self.isSelectedUnvisitedExpression
+                Self.isSelectedHighlightVisibleExpression
+            }
             MapStatusColor.selectedHome
 
             Self.digitallyEngagedExpression
@@ -741,6 +640,15 @@ final class MapLayerManager {
             }
             MapStatusColor.teammateTouched
 
+            Exp(.eq) {
+                Exp(.get) { "segment_status" }
+                "do_not_knock"
+            }
+            MapStatusColor.doNotKnock
+
+            Self.cardEngagedExpression
+            MapStatusColor.qrScanned
+
             Self.isSelectedUnvisitedSegmentExpression
             MapStatusColor.selectedHome
 
@@ -785,12 +693,6 @@ final class MapLayerManager {
                 "flyer_unvisited"
             }
             MapStatusColor.flyerUntouched
-
-            Exp(.eq) {
-                Exp(.get) { "segment_status" }
-                "do_not_knock"
-            }
-            MapStatusColor.doNotKnock
 
             Exp(.eq) {
                 Exp(.get) { "segment_status" }
@@ -1234,20 +1136,7 @@ final class MapLayerManager {
     
     /// Opacity vs camera zoom for house number labels.
     private static var addressNumbersZoomOpacityExpression: Exp {
-        Exp(.interpolate) {
-            Exp(.linear)
-            Exp(.zoom)
-            16.0
-            0.0
-            16.25
-            0.28
-            16.8
-            0.62
-            17.8
-            0.9
-            18.1
-            1.0
-        }
+        PropertyAddressLabelPolicy.zoomOpacity
     }
 
     /// Opacity vs camera zoom for the compact house emblems. They bridge the gap before
@@ -1412,7 +1301,16 @@ final class MapLayerManager {
     private var diamondTerritoryBoundarySignature = "none"
     private var cachedTownhomeOverlayData: Data?
     private var cachedTownhomeStatusInputSignature: Int?
+    private var townhomeOverlayAddressIds: [UUID] = []
     private var cachedTownhomeGeometrySignature: Int?
+    private var cachedTownhomeContext: TownhomePreparationContext?
+    private var cachedTownhomeBounds: SessionMapBounds?
+    private var townhomeViewportTask: Task<Void, Never>?
+    private var townhomeViewportRequestID: UUID?
+    private var latestTownhomeStatuses: [UUID: AddressStatus] = [:]
+    private var latestTownhomeRows: [UUID: AddressStatusRow] = [:]
+    private var latestTownhomeUser: UUID?
+    private var latestTownhomeCovered: Set<UUID> = []
     private var cardEngagementRows: [BusinessCardEngagement] = []
     private var cardBuildingIdentifiersByAddress: [UUID: Set<String>] = [:]
     private var buildingFeatureStateCache: [String: [String: Any]] = [:]
@@ -1424,14 +1322,26 @@ final class MapLayerManager {
     func updateParcelAddressLinks(_ links: [String: [String]]) {
         guard currentAddressIDsByParcel == nil || parcelIdsByAddressId != links else { return }
         currentAddressIDsByParcel = Self.parcelTapAddressIndex(links)
+        // The first relationship snapshot has no old parcel state to reset or
+        // saved address state to replay. Keep the tap index, but avoid building
+        // whole-farm change and ownership sets during initial map opening.
+        if parcelIdsByAddressId.isEmpty && parcelSelectionCache.isEmpty && addressFeatureStateCache.isEmpty {
+            parcelIdsByAddressId = links
+            return
+        }
         let affected = Self.changedParcelLinkIDs(previous: parcelIdsByAddressId, next: links)
+        let requiringReset = Self.parcelLinkIDsRequiringReset(previous: parcelIdsByAddressId, next: links,
+                                                            selected: parcelSelectionCache)
         parcelIdsByAddressId = links
         guard let mapView else { return }
+        // Build ownership once. Scanning every home's links for each affected
+        // parcel made a large farm's first source update quadratic.
+        let ownedParcels = Set(links.values.joined())
         var cleared: [String: Any] = ["status": "not_visited", "scans_total": 0, "qr_scanned": false,
                                     "visit_owner": "", "selected": false]
         if let scope = farmCycleStyleScope { cleared = scope.stamp(cleared) }
-        for id in affected {
-            if !links.values.contains(where: { $0.contains(id) }) { parcelSelectionCache.remove(id) }
+        for id in requiringReset {
+            if !ownedParcels.contains(id) { parcelSelectionCache.remove(id) }
             cleared["selected"] = parcelSelectionCache.contains(id)
             applyParcelFeatureState(featureId: id, state: cleared, mapView: mapView)
             applyParcelFeatureState(featureId: "parcel:" + id, state: cleared, mapView: mapView)
@@ -1463,6 +1373,14 @@ final class MapLayerManager {
     private static func normalizedParcelTapID(_ id: String) -> String {
         let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return key.hasPrefix("parcel:") ? String(key.dropFirst(7)) : key
+    }
+
+    /// Fresh parcels already have the style's default state. Only previously
+    /// owned/selected parcels can contain stale state that needs clearing.
+    static func parcelLinkIDsRequiringReset(previous: [String: [String]], next: [String: [String]],
+                                           selected: Set<String>) -> Set<String> {
+        changedParcelLinkIDs(previous: previous, next: next)
+            .intersection(Set(previous.values.joined()).union(selected))
     }
 
     static func changedParcelLinkIDs(previous: [String: [String]], next: [String: [String]]) -> Set<String> {
@@ -1540,6 +1458,7 @@ final class MapLayerManager {
     var showUntouched = true
     var showOrphans = true
     private var lastBuildingsSourceSignature: Int?
+    private var lastBuildingsInputSignature: Int?
     private var lastTownhomeOverlaySignature: Int?
 #if DEBUG
     private var lastTownhomeOverlayRenderedUnitCounts: [String: Int] = [:]
@@ -1547,6 +1466,7 @@ final class MapLayerManager {
     private var lastAddressesSourceSignature: Int?
     private var lastRoadsSourceSignature: Int?
     private var lastParcelsSourceSignature: Int?
+    private var lastParcelsInputSignature: Int?
     private var cachedAddressPointSignature: Int?
     private var cachedAddressPolygonData: Data?
     private var lastAddressNumbersSourceSignature: Int?
@@ -1587,16 +1507,22 @@ final class MapLayerManager {
 
     private func resetSourceSignaturesForStyleReload() {
         lastBuildingsSourceSignature = nil
+        lastBuildingsInputSignature = nil
         lastTownhomeOverlaySignature = nil
         cachedTownhomeGeometrySignature = nil
+        cancelTownhomeViewportPreparation()
+        cachedTownhomeContext = nil
+        cachedTownhomeBounds = nil
         cachedTownhomeOverlayData = nil
         cachedTownhomeStatusInputSignature = nil
+        townhomeOverlayAddressIds = []
 #if DEBUG
         lastTownhomeOverlayRenderedUnitCounts = [:]
 #endif
         lastAddressesSourceSignature = nil
         lastRoadsSourceSignature = nil
         lastParcelsSourceSignature = nil
+        lastParcelsInputSignature = nil
         lastAddressNumbersSourceSignature = nil
         lastAddressNumbersVisible = nil
         lastTeammatePresenceSignature = nil
@@ -2238,77 +2164,24 @@ final class MapLayerManager {
     }
 
     private func setupManualPinLayer() {
-        guard let mapView = mapView else { return }
-        guard mapView.mapboxMap.sourceExists(withId: Self.addressesSourceId) else {
-            print("⚠️ [MapLayer] Manual pin layers waiting for addresses source")
-            return
-        }
-
-        guard let baseModelURL = Self.manualPinModelURL(resourceName: "PushPinBase"),
-              let topModelURL = Self.manualPinModelURL(resourceName: "PushPinTop") else {
-            print("❌ [MapLayer] Missing bundled split PushPin GLB assets for manual pin model layers")
-            return
-        }
-
-        do {
-            try mapView.mapboxMap.addStyleModel(modelId: Self.manualPinBaseModelId, modelUri: baseModelURL.absoluteString)
-            try mapView.mapboxMap.addStyleModel(modelId: Self.manualPinTopModelId, modelUri: topModelURL.absoluteString)
-        } catch {
-            print("ℹ️ [MapLayer] Manual pin models already registered or unavailable to re-register: \(error)")
-        }
-
-        if mapView.mapboxMap.layerExists(withId: Self.manualPinBaseLayerId),
-           mapView.mapboxMap.layerExists(withId: Self.manualPinLayerId) {
-            print("🔍 [MapLayer] Manual pin model layers already present base=true top=true")
-            return
-        }
-
-        if mapView.mapboxMap.layerExists(withId: Self.manualPinLayerId) {
-            try? mapView.mapboxMap.removeLayer(withId: Self.manualPinLayerId)
-        }
-        if mapView.mapboxMap.layerExists(withId: Self.manualPinBaseLayerId) {
-            try? mapView.mapboxMap.removeLayer(withId: Self.manualPinBaseLayerId)
-        }
-
-        func makePinLayer(id: String, modelId: String) -> ModelLayer {
-            var layer = ModelLayer(id: id, source: Self.addressesSourceId)
-            layer.modelId = .constant(modelId)
-            layer.modelType = .constant(.common3d)
-            layer.modelScale = .constant([Self.manualPinModelScale, Self.manualPinModelScale, Self.manualPinModelScale])
-            layer.modelRotation = .constant([0.0, 0.0, 0.0])
-            layer.modelTranslation = .expression(
-                Exp(.coalesce) {
-                    Exp(.get) { "manual_pin_translation" }
-                    Exp(.literal) { [0.0, 0.0, 0.0] }
-                }
-            )
-            layer.modelEmissiveStrength = .constant(0.22)
-            layer.modelOpacity = .constant(1.0)
-            layer.modelCastShadows = .constant(false)
-            layer.modelReceiveShadows = .constant(false)
-            layer.minZoom = Self.addressMarkersLayerMinZoom
-            layer.filter = Self.manualPinFilterExpression
-            return layer
-        }
-
-        let baseLayer = makePinLayer(id: Self.manualPinBaseLayerId, modelId: Self.manualPinBaseModelId)
-        var topLayer = makePinLayer(id: Self.manualPinLayerId, modelId: Self.manualPinTopModelId)
-        topLayer.modelColor = .expression(Self.manualPinModelColorExpression)
-        topLayer.modelColorMixIntensity = .constant(1.0)
-
-        do {
-            let layerIds = Set(mapView.mapboxMap.allLayerIdentifiers.map(\.id))
-            if layerIds.contains(Self.selectedAddressesLayerId) {
-                try mapView.mapboxMap.addLayer(baseLayer, layerPosition: .above(Self.selectedAddressesLayerId))
-            } else if layerIds.contains(Self.addressesLayerId) {
-                try mapView.mapboxMap.addLayer(baseLayer, layerPosition: .above(Self.addressesLayerId))
-            } else {
-                try mapView.mapboxMap.addLayer(baseLayer)
+        guard let map = mapView?.mapboxMap else { return }
+        // The main address source already includes dropped homes. Keep these
+        // compatibility layers hidden to prevent duplicate pins in either mode.
+        // never register the retired GLB pushpin models.
+        for (id, template) in [
+            (Self.manualPinBaseLayerId, Self.addressesLayerId),
+            (Self.manualPinLayerId, Self.selectedAddressesLayerId)
+        ] {
+            guard !map.layerExists(withId: id) else { continue }
+            do {
+                var layer = try map.layer(withId: template, type: FillExtrusionLayer.self)
+                layer.id = id
+                layer.filter = Self.manualPinFilterExpression
+                layer.visibility = .constant(.none)
+                try map.addLayer(layer)
+            } catch {
+                print("❌ [MapLayer] Error adding round manual address layer: \(error)")
             }
-            try mapView.mapboxMap.addLayer(topLayer, layerPosition: .above(Self.manualPinBaseLayerId))
-            print("✅ [MapLayer] Added split manual pin model layers (\(Self.manualPinBaseLayerId), \(Self.manualPinLayerId))")
-        } catch {
-            print("❌ [MapLayer] Error adding manual pin model layers: \(error)")
         }
     }
 
@@ -3026,6 +2899,8 @@ final class MapLayerManager {
         } else {
             dataToUse = Self.encodedEmptyBuildings()
         }
+        let inputSignature = Self.sourceSignature(for: dataToUse)
+        guard lastBuildingsSourceSignature == nil || lastBuildingsInputSignature != inputSignature else { return }
         
         do {
             let decoder = JSONDecoder()
@@ -3037,10 +2912,14 @@ final class MapLayerManager {
             let filtered = BuildingFeatureCollection(type: "FeatureCollection", features: polygonOnly)
             let filteredData = try Self.normalizedBuildingSourceGeoJSONData(filtered)
             let signature = Self.sourceSignature(for: filteredData)
-            guard lastBuildingsSourceSignature != signature else { return }
+            guard lastBuildingsSourceSignature != signature else {
+                lastBuildingsInputSignature = inputSignature
+                return
+            }
             let geoJSON = try JSONDecoder().decode(GeoJSONObject.self, from: filteredData)
             mapView.mapboxMap.updateGeoJSONSource(withId: Self.buildingsSourceId, geoJSON: geoJSON)
             lastBuildingsSourceSignature = signature
+            lastBuildingsInputSignature = inputSignature
             replayCachedBuildingFeatureStates(reason: "geojson_buildings_update", featureIDs: Set(polygonOnly.flatMap { $0.properties.buildingIdentifierCandidates }))
             if polygonOnly.count < collection.features.count {
                 print("✅ [MapLayer] Updated buildings source (\(polygonOnly.count) polygons, filtered \(collection.features.count - polygonOnly.count) non-polygons)")
@@ -3105,14 +2984,14 @@ final class MapLayerManager {
         (try? JSONEncoder().encode(BuildingFeatureCollection(type: "FeatureCollection", features: []))) ?? Data()
     }
 
-    private static func sourceSignature(for data: Data) -> Int {
+    private nonisolated static func sourceSignature(for data: Data) -> Int {
         var hasher = Hasher()
         hasher.combine(data.count)
         hasher.combine(data)
         return hasher.finalize()
     }
 
-    private static func stableJSONData(withJSONObject object: Any) throws -> Data {
+    private nonisolated static func stableJSONData(withJSONObject object: Any) throws -> Data {
         try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 
@@ -3131,7 +3010,208 @@ final class MapLayerManager {
     func advanceTownhomeGeometryCache(from oldKey: String, links oldLinks: [String: [UUID]],
                                      to newKey: String, links newLinks: [String: [UUID]]) {
         guard cachedTownhomeGeometrySignature == Self.townhomeGeometrySignature(key: oldKey, links: oldLinks) else { return }
+        if cachedTownhomeContext != nil {
+            // The installed segments remain valid for this singleton edit, but
+            // future viewport preparation needs the new authoritative snapshot.
+            cachedTownhomeGeometrySignature = nil
+            cachedTownhomeContext = nil
+            cancelTownhomeViewportPreparation()
+            return
+        }
         cachedTownhomeGeometrySignature = Self.townhomeGeometrySignature(key: newKey, links: newLinks)
+    }
+
+    struct PreparedTownhomeOverlay {
+        let data: Data
+        let cardLinks: [UUID: Set<String>]
+        let source: PreparedTownhomeSource?
+        let context: TownhomePreparationContext?
+        let bounds: SessionMapBounds?
+    }
+
+    /// Full authoritative relationships, plus a conservative index for visual
+    /// preparation. An intersecting roof always keeps every related unit/parcel.
+    struct TownhomePreparationContext {
+        let id = UUID()
+        let buildings: [BuildingFeature]
+        let addresses: [AddressFeature]
+        let parcels: [ParcelFeature]
+        let links: [String: [UUID]]
+        let cardLinks: [UUID: Set<String>]
+        let index: SessionMapSpatialIndex<BuildingFeature>
+        let parcelIndex: SessionMapSpatialIndex<Int>
+        let parcelIdentityIndex: SessionMapFeatureIndex<Int>
+        let addressIdsByBuilding: [String: Set<UUID>]
+        let addressesById: [UUID: AddressFeature]
+
+        nonisolated init(buildings: [BuildingFeature], addresses: [AddressFeature], parcels: [ParcelFeature], links: [String: [UUID]]) {
+            self.buildings = buildings; self.addresses = addresses; self.parcels = parcels; self.links = links
+            cardLinks = MapLayerManager.cardEngagementBuildingLinks(buildings: buildings, addresses: addresses,
+                orderedAddressIdsByBuilding: links)
+            index = SessionMapSpatialIndex(buildings) { SessionMapBounds(geometry: $0.geometry) }
+            parcelIndex = SessionMapSpatialIndex(Array(parcels.indices)) { SessionMapBounds(geometry: parcels[$0].geometry) }
+            parcelIdentityIndex = SessionMapFeatureIndex(Array(parcels.indices)) { index in
+                let parcel = parcels[index], p = parcel.properties
+                return ([parcel.id, p.id, p.parcelId, p.externalId, p.addressId].compactMap { $0 } + (p.addressIds ?? []))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            }
+            var byBuilding: [String: Set<UUID>] = [:]
+            for (id, aliases) in cardLinks { for alias in aliases { byBuilding[alias, default: []].insert(id) } }
+            addressIdsByBuilding = byBuilding
+            var byId: [UUID: AddressFeature] = [:]
+            for address in addresses {
+                if let rawId = address.properties.id ?? address.id, let id = UUID(uuidString: rawId) { byId[id] = address }
+            }
+            addressesById = byId
+        }
+
+        nonisolated func parcelsForOverlay(buildings selected: [BuildingFeature]) -> [ParcelFeature] {
+            guard selected.count != buildings.count else { return parcels }
+            var addressIds: Set<UUID> = []
+            var positions: Set<Int> = []
+            for building in selected {
+                for alias in MapLayerManager.normalizedBuildingIdentifiers(for: building) {
+                    addressIds.formUnion(addressIdsByBuilding[alias] ?? [])
+                }
+                if let bounds = SessionMapBounds(geometry: building.geometry) {
+                    positions.formUnion(parcelIndex.matching(bounds))
+                }
+            }
+            var identities = Set(addressIds.map { $0.uuidString.lowercased() })
+            for id in addressIds {
+                guard let address = addressesById[id] else { continue }
+                identities.formUnion([address.properties.parcelId, address.properties.campaignParcelId]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+                // Older pins can point outside the roof; retain every possible
+                // containing parcel so their ambiguity/coverage rules stay exact.
+                if let bounds = SessionMapBounds(geometry: address.geometry) {
+                    positions.formUnion(parcelIndex.matching(bounds))
+                }
+            }
+            positions.formUnion(parcelIdentityIndex.matching(identities))
+            return positions.sorted().map { parcels[$0] }
+        }
+
+        nonisolated func prepare(bounds: SessionMapBounds?, statuses: [UUID: AddressStatus], rows: [UUID: AddressStatusRow],
+            currentUserId: UUID?, covered: Set<UUID>) -> PreparedTownhomeOverlay {
+            let selected = bounds.map(index.matching) ?? buildings
+            let relevantParcels = parcelsForOverlay(buildings: selected)
+            let result = MapLayerManager.prepareTownhomeOverlay(buildings: selected, addresses: addresses, links: links,
+                statuses: statuses, rows: rows, currentUserId: currentUserId, covered: covered, parcels: relevantParcels, cardLinks: cardLinks)
+            return PreparedTownhomeOverlay(data: result.data, cardLinks: result.cardLinks, source: result.source,
+                context: self, bounds: bounds)
+        }
+    }
+
+    /// Includes every value needed by the renderer, decoded on the worker once.
+    struct PreparedTownhomeSource {
+        let data: Data
+        let geoJSON: GeoJSONObject
+        let signature: Int
+        let featureIdsByBuilding: [String: Set<String>]
+        let completeBuildingIds: Set<String>
+        let featureCount: Int
+        let addressIds: [UUID]
+    }
+
+    nonisolated static func prepareTownhomeSource(_ data: Data) -> PreparedTownhomeSource? {
+        guard let geoJSON = try? JSONDecoder().decode(GeoJSONObject.self, from: data),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let features = root["features"] as? [[String: Any]] else { return nil }
+        let ids = townhomeOverlayFeatureIdsByBuildingIdentifier(features: features)
+        return PreparedTownhomeSource(data: data, geoJSON: geoJSON, signature: sourceSignature(for: data),
+            featureIdsByBuilding: ids, completeBuildingIds: completeTownhomeOverlayBuildingIdentifiers(features: features),
+            featureCount: features.count,
+            addressIds: Set(features.compactMap { feature -> UUID? in
+                guard let properties = feature["properties"] as? [String: Any],
+                      let id = properties["address_id"] as? String else { return nil }
+                return UUID(uuidString: id)
+            }).sorted { $0.uuidString < $1.uuidString })
+    }
+
+    /// Pure preparation; Mapbox installation and cache ownership stay on the caller.
+    nonisolated static func prepareTownhomeOverlay(buildings: [BuildingFeature], addresses: [AddressFeature],
+        links: [String: [UUID]], statuses: [UUID: AddressStatus], rows: [UUID: AddressStatusRow],
+        currentUserId: UUID?, covered: Set<UUID>, parcels: [ParcelFeature], cardLinks: [UUID: Set<String>]? = nil) -> PreparedTownhomeOverlay {
+        let geometryTrace = PerfTrace.begin("campaign_open", "prepare_townhome_geometry")
+        let data = buildTownhomeStatusOverlayGeoJSON(buildings: buildings, addresses: addresses,
+                orderedAddressIdsByBuilding: links, addressStatuses: statuses, addressStatusRows: rows,
+                currentUserId: currentUserId, workspaceCoveredAddressIds: covered, parcels: parcels)
+                ?? encodedEmptyTownhomeOverlay()
+        geometryTrace.end()
+        let sourceTrace = PerfTrace.begin("campaign_open", "prepare_townhome_source")
+        let source = prepareTownhomeSource(data)
+        sourceTrace.end()
+        let linksTrace = PerfTrace.begin("campaign_open", "prepare_card_links")
+        let cardLinks = cardLinks ?? cardEngagementBuildingLinks(buildings: buildings, addresses: addresses,
+            orderedAddressIdsByBuilding: links)
+        linksTrace.end()
+        return PreparedTownhomeOverlay(data: data, cardLinks: cardLinks, source: source, context: nil, bounds: nil)
+    }
+
+    func townhomePreparationContext(key: String?, links: [String: [UUID]]) -> TownhomePreparationContext? {
+        guard let key, cachedTownhomeGeometrySignature == Self.townhomeGeometrySignature(key: key, links: links) else { return nil }
+        return cachedTownhomeContext
+    }
+
+    func townhomeViewportBounds() -> SessionMapBounds? {
+        guard let mapView, mapView.bounds.width > 0, mapView.bounds.height > 0 else { return nil }
+        let bounds = mapView.mapboxMap.coordinateBounds(for: mapView.bounds)
+        return SessionMapBounds(west: bounds.southwest.longitude, south: bounds.southwest.latitude,
+            east: bounds.northeast.longitude, north: bounds.northeast.latitude)
+    }
+
+    func hasPreparedTownhomeGeometry(key: String?, links: [String: [UUID]]) -> Bool {
+        guard let key else { return false }
+        return cachedTownhomeOverlayData != nil &&
+            cachedTownhomeGeometrySignature == Self.townhomeGeometrySignature(key: key, links: links) &&
+            townhomeViewportIsPrepared()
+    }
+
+    private func townhomeViewportIsPrepared() -> Bool {
+        guard let prepared = cachedTownhomeBounds else { return cachedTownhomeOverlayData != nil }
+        guard let viewport = townhomeViewportBounds() else { return false }
+        return prepared.contains(viewport)
+    }
+
+    func cancelTownhomeViewportPreparation() {
+        townhomeViewportTask?.cancel()
+        townhomeViewportTask = nil
+        townhomeViewportRequestID = nil
+    }
+
+    /// Camera events only query bounds. New geometry is prepared outside the
+    /// interface thread, with cancellation and a buffer to avoid edge churn.
+    func refreshTownhomeViewport() {
+        guard let context = cachedTownhomeContext, !townhomeViewportIsPrepared(), townhomeViewportTask == nil,
+              let viewport = townhomeViewportBounds(), let mapView else { return }
+        let bounds = viewport.padded(fraction: 0.5)
+        let statuses = latestTownhomeStatuses, rows = latestTownhomeRows
+        let user = latestTownhomeUser, covered = latestTownhomeCovered
+        let requestID = UUID()
+        townhomeViewportRequestID = requestID
+        townhomeViewportTask = Task { @MainActor [weak self, weak mapView] in
+            let worker = Task.detached(priority: .userInitiated) {
+                context.prepare(bounds: bounds, statuses: statuses, rows: rows, currentUserId: user, covered: covered)
+            }
+            let prepared = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard let self, self.townhomeViewportRequestID == requestID else { return }
+            self.townhomeViewportTask = nil
+            self.townhomeViewportRequestID = nil
+            guard !Task.isCancelled, let mapView, self.mapView === mapView,
+                  self.cachedTownhomeContext?.id == context.id else { return }
+            // If the camera outran this preparation, keep the current source
+            // and prepare its newest viewport rather than flashing an old area.
+            guard let current = self.townhomeViewportBounds(), bounds.contains(current) else {
+                self.refreshTownhomeViewport()
+                return
+            }
+            self.installTownhomeOverlay(prepared.data, on: mapView, prepared: prepared.source)
+            self.cachedTownhomeBounds = bounds
+            _ = self.updateCachedTownhomeStatuses(addressStatuses: self.latestTownhomeStatuses,
+                addressStatusRows: self.latestTownhomeRows, currentUserId: self.latestTownhomeUser,
+                workspaceCoveredAddressIds: self.latestTownhomeCovered)
+        }
     }
 
     func updateTownhomeStatusOverlay(
@@ -3143,21 +3223,30 @@ final class MapLayerManager {
         currentUserId: UUID? = nil,
         workspaceCoveredAddressIds: Set<UUID> = [],
         parcels: [ParcelFeature] = [],
-        geometryCacheKey: String? = nil
+        geometryCacheKey: String? = nil,
+        prepared: PreparedTownhomeOverlay? = nil
     ) {
         guard let mapView = mapView else { return }
+        latestTownhomeStatuses = addressStatuses
+        latestTownhomeRows = addressStatusRows
+        latestTownhomeUser = currentUserId
+        latestTownhomeCovered = workspaceCoveredAddressIds
 
         var geometrySignature: Int?
         if let geometryCacheKey {
             geometrySignature = Self.townhomeGeometrySignature(key: geometryCacheKey, links: orderedAddressIdsByBuilding)
             if cachedTownhomeGeometrySignature == geometrySignature,
+               (townhomeViewportIsPrepared() || (prepared == nil && cachedTownhomeContext != nil)),
                updateCachedTownhomeStatuses(addressStatuses: addressStatuses, addressStatusRows: addressStatusRows,
                     currentUserId: currentUserId, workspaceCoveredAddressIds: workspaceCoveredAddressIds) {
+                // The camera can leave the buffer while another source update
+                // awaits its worker. Never fall back to a full main-thread build.
+                refreshTownhomeViewport()
                 PerfTrace.event("farm_map", "townhome_geometry_reused")
                 return
             }
         }
-        let cardLinks = Self.cardEngagementBuildingLinks(
+        let cardLinks = prepared?.cardLinks ?? Self.cardEngagementBuildingLinks(
             buildings: buildings, addresses: addresses,
             orderedAddressIdsByBuilding: orderedAddressIdsByBuilding
         )
@@ -3166,7 +3255,7 @@ final class MapLayerManager {
             updateCardEngagement(cardEngagementRows)
         }
 
-        let data = Self.buildTownhomeStatusOverlayGeoJSON(
+        let data = prepared?.data ?? Self.buildTownhomeStatusOverlayGeoJSON(
             buildings: buildings,
             addresses: addresses,
             orderedAddressIdsByBuilding: orderedAddressIdsByBuilding,
@@ -3185,8 +3274,13 @@ final class MapLayerManager {
             )
         }
 #endif
-        installTownhomeOverlay(data, on: mapView)
+        installTownhomeOverlay(data, on: mapView, prepared: prepared?.source)
         cachedTownhomeGeometrySignature = geometrySignature
+        cancelTownhomeViewportPreparation()
+        cachedTownhomeContext = prepared?.context
+        cachedTownhomeBounds = prepared?.bounds
+        // Initial camera framing can finish while a worker is preparing.
+        refreshTownhomeViewport()
     }
 
     /// Replace only the edited row's segments, retaining every other building's overlay.
@@ -3204,6 +3298,8 @@ final class MapLayerManager {
                 with: replacement, identifiers: identifiers) else { return }
         installTownhomeOverlay(merged, on: mapView)
         cachedTownhomeGeometrySignature = nil
+        cachedTownhomeContext = nil
+        cancelTownhomeViewportPreparation()
     }
 
     static func replacingTownhomeRows(in existing: Data, with replacement: Data, identifiers: Set<String>) -> Data? {
@@ -3228,15 +3324,19 @@ final class MapLayerManager {
         currentUserId: UUID?,
         workspaceCoveredAddressIds: Set<UUID>
     ) -> Bool {
+        latestTownhomeStatuses = addressStatuses
+        latestTownhomeRows = addressStatusRows
+        latestTownhomeUser = currentUserId
+        latestTownhomeCovered = workspaceCoveredAddressIds
         guard let mapView, let cachedTownhomeOverlayData else { return false }
         // Avoid decoding thousands of polygons when their visual state is unchanged.
         var hasher = Hasher()
-        for id in Set(addressStatuses.keys).union(addressStatusRows.keys).sorted(by: { $0.uuidString < $1.uuidString }) {
+        for id in townhomeOverlayAddressIds {
             hasher.combine(id)
-            hasher.combine(Self.overlaySegmentStatus(for: addressStatuses[id]))
-            hasher.combine(Self.overlayVisitOwner(for: addressStatusRows[id], currentUserId: currentUserId))
+            let covered = workspaceCoveredAddressIds.contains(id)
+            hasher.combine(covered ? "visited" : Self.overlaySegmentStatus(for: addressStatuses[id]))
+            hasher.combine(covered ? "teammate" : Self.overlayVisitOwner(for: addressStatusRows[id], currentUserId: currentUserId))
         }
-        for id in workspaceCoveredAddressIds.sorted(by: { $0.uuidString < $1.uuidString }) { hasher.combine(id) }
         let signature = hasher.finalize()
         if cachedTownhomeStatusInputSignature == signature { return true }
         guard let data = Self.updatingTownhomeOverlayStatuses(
@@ -3249,29 +3349,31 @@ final class MapLayerManager {
         return true
     }
 
-    private func installTownhomeOverlay(_ data: Data, on mapView: MapView) {
+    private func installTownhomeOverlay(_ data: Data, on mapView: MapView, prepared: PreparedTownhomeSource? = nil) {
         if cachedTownhomeOverlayData != data { cachedTownhomeStatusInputSignature = nil }
         cachedTownhomeOverlayData = data
-        let signature = Self.sourceSignature(for: data)
+        let signature = prepared?.signature ?? Self.sourceSignature(for: data)
         guard lastTownhomeOverlaySignature != signature else { return }
 
-        do {
-            let geoJSON = try JSONDecoder().decode(GeoJSONObject.self, from: data)
-            mapView.mapboxMap.updateGeoJSONSource(withId: Self.townhomeOverlaySourceId, geoJSON: geoJSON)
+        if let source = prepared ?? Self.prepareTownhomeSource(data) {
+            mapView.mapboxMap.updateGeoJSONSource(withId: Self.townhomeOverlaySourceId, geoJSON: source.geoJSON)
             lastTownhomeOverlaySignature = signature
-            townhomeOverlayFeatureIdsByBuildingIdentifier = Self.townhomeOverlayFeatureIdsByBuildingIdentifier(from: data)
+            townhomeOverlayFeatureIdsByBuildingIdentifier = source.featureIdsByBuilding
+            townhomeOverlayAddressIds = source.addressIds
             syncTownhomeOverlayBaseStates(nextBuildingIdentifiers: Set(townhomeOverlayFeatureIdsByBuildingIdentifier.keys))
             do {
                 try diamondGeometryProvider.applyCoveredTownhomeBuildings(
-                    Self.completeTownhomeOverlayBuildingIdentifiers(from: data), on: mapView
+                    source.completeBuildingIds, on: mapView
                 )
             } catch {
                 print("❌ [DIAMOND] Could not update townhome coverage: \(error)")
             }
-            let overlayCount = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
-                .flatMap { $0["features"] as? [[String: Any]] }?
-                .count ?? 0
-            print("✅ [MapLayer] Updated townhouse overlay source (\(overlayCount) features)")
+            print("✅ [MapLayer] Updated townhouse overlay source (\(source.featureCount) features)")
+            // Slices can arrive or disappear after a tap as the overlay viewport changes.
+            for buildingID in selectedTownhomeAddressByBuilding.keys {
+                guard let state = buildingFeatureStateCache[buildingID] else { continue }
+                applyBuildingFeatureState(featureId: buildingID, state: state, mapView: mapView, logSuccess: false)
+            }
             replayTownhomeOverlaySelectionStates(reason: "townhome_overlay_update")
             // Only the townhome source changed; replay its engagement state
             // directly instead of rewriting every address and parcel source.
@@ -3281,8 +3383,8 @@ final class MapLayerManager {
                 mapView.mapboxMap.setFeatureState(sourceId: Self.townhomeOverlaySourceId,
                     sourceLayerId: nil, featureId: id, state: ["card_engaged": engaged], callback: { _ in })
             }
-        } catch {
-            print("❌ [MapLayer] Error updating townhouse overlay: \(error)")
+        } else {
+            print("❌ [MapLayer] Invalid prepared townhouse overlay")
         }
     }
 
@@ -3321,12 +3423,16 @@ final class MapLayerManager {
         Set(townhomeOverlayFeatureIdsByBuildingIdentifier(from: data).keys)
     }
 
-    static func townhomeOverlayFeatureIdsByBuildingIdentifier(from data: Data) -> [String: Set<String>] {
+    nonisolated static func townhomeOverlayFeatureIdsByBuildingIdentifier(from data: Data) -> [String: Set<String>] {
         guard let collection = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let features = collection["features"] as? [[String: Any]] else {
             return [:]
         }
 
+        return townhomeOverlayFeatureIdsByBuildingIdentifier(features: features)
+    }
+
+    private nonisolated static func townhomeOverlayFeatureIdsByBuildingIdentifier(features: [[String: Any]]) -> [String: Set<String>] {
         var result: [String: Set<String>] = [:]
         for feature in features {
             guard let properties = feature["properties"] as? [String: Any],
@@ -3350,9 +3456,13 @@ final class MapLayerManager {
 
     // Hide the tiled parent only when every unit has a replacement extrusion.
     // This prevents tile simplification from showing the parent through its walls.
-    static func completeTownhomeOverlayBuildingIdentifiers(from data: Data) -> Set<String> {
+    nonisolated static func completeTownhomeOverlayBuildingIdentifiers(from data: Data) -> Set<String> {
         guard let collection = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let features = collection["features"] as? [[String: Any]] else { return [] }
+        return completeTownhomeOverlayBuildingIdentifiers(features: features)
+    }
+
+    private nonisolated static func completeTownhomeOverlayBuildingIdentifiers(features: [[String: Any]]) -> Set<String> {
         var expected: [String: Int] = [:]
         var rendered: [String: Set<String>] = [:]
         for feature in features {
@@ -3394,7 +3504,7 @@ final class MapLayerManager {
         townhomeOverlayBaseStateBuildingIdentifiers = normalizedNext
     }
 
-    private static func normalizedStringValue(_ value: Any?) -> String? {
+    private nonisolated static func normalizedStringValue(_ value: Any?) -> String? {
         switch value {
         case let string as String:
             let normalized = string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -3411,7 +3521,7 @@ final class MapLayerManager {
         }
     }
 
-    private static func normalizedStringValues(_ value: Any?) -> [String] {
+    private nonisolated static func normalizedStringValues(_ value: Any?) -> [String] {
         if let values = value as? [Any] {
             return values.compactMap(normalizedStringValue)
         }
@@ -3451,7 +3561,7 @@ final class MapLayerManager {
     }
 #endif
 
-    private static func encodedEmptyTownhomeOverlay() -> Data {
+    private nonisolated static func encodedEmptyTownhomeOverlay() -> Data {
         let collection: [String: Any] = [
             "type": "FeatureCollection",
             "features": [] as [[String: Any]]
@@ -3459,7 +3569,7 @@ final class MapLayerManager {
         return (try? stableJSONData(withJSONObject: collection)) ?? Data()
     }
 
-    static func buildTownhomeStatusOverlayGeoJSON(
+    nonisolated static func buildTownhomeStatusOverlayGeoJSON(
         buildings: [BuildingFeature],
         addresses: [AddressFeature],
         orderedAddressIdsByBuilding: [String: [UUID]],
@@ -3472,6 +3582,25 @@ final class MapLayerManager {
         let addressContextsById = overlayAddressContextsById(addresses)
         let addressesByBuilding = Dictionary(grouping: addressContextsById.values, by: \.buildingGersId)
         let normalizedLinks = normalizedOrderedAddressIdsByBuilding(orderedAddressIdsByBuilding)
+        // Resolve candidates before touching parcel geometry. Most roofs have
+        // one home and require no supplemental segments or parcel inference.
+        let candidates = buildings.compactMap { building -> (BuildingFeature, [String], [OverlayAddressContext])? in
+            let identifiers = normalizedBuildingIdentifiers(for: building)
+            let resolution = orderedAddressResolutionForTownhome(buildingIdentifiers: identifiers,
+                embeddedAddressIds: building.properties.addressUUIDs, fallbackAddressId: building.properties.addressId,
+                addressesById: addressContextsById, addressesByBuilding: addressesByBuilding,
+                orderedAddressIdsByBuilding: normalizedLinks)
+            // A lot line crossing a single home's footprint does not make it a shared roof.
+            // For a partially linked row, keep the parcel slice when the building itself
+            // indicates there are multiple homes.
+            let properties = building.properties
+            let hasSharedRoof = properties.isTownhome || properties.unitsCount > 1 || (properties.addressCount ?? 0) > 1
+            let hasOneKnownUnit = hasSharedRoof && !parcels.isEmpty && resolution.addresses.count == 1
+            guard shouldRenderTownhomeOverlay(for: resolution.addresses) || hasOneKnownUnit else { return nil }
+            return (building, identifiers, resolution.addresses)
+        }
+        guard !candidates.isEmpty else { return encodedEmptyTownhomeOverlay() }
+        let candidateAddressIds = Set(candidates.flatMap { $0.2.map(\.id) })
         // Index once: each multi-home building needs only parcels linked to its
         // own addresses. Scanning every parcel for every building freezes large farms.
         var parcelIndicesByAddress: [UUID: [Int]] = [:]
@@ -3507,8 +3636,15 @@ final class MapLayerManager {
         func cell(_ x: Double, _ y: Double) -> ParcelCell {
             ParcelCell(x: Int(floor(x / cellSize)), y: Int(floor(y / cellSize)))
         }
+        let needsParcelInference = candidateAddressIds.contains { (parcelIndicesByAddress[$0] ?? []).isEmpty }
+        // Include other unlinked pins in ambiguity checks, even when their roof
+        // needs no segment. Two homes in one unlinked parcel must remain unresolved.
+        let unlinkedAddresses = needsParcelInference ? addresses.filter { address in
+            guard let rawId = address.properties.id ?? address.id, let id = UUID(uuidString: rawId) else { return false }
+            return (parcelIndicesByAddress[id] ?? []).isEmpty
+        } : []
         var parcelsByCell: [ParcelCell: [Int]] = [:]
-        for (index, parcel) in parcels.enumerated() {
+        for (index, parcel) in parcels.enumerated() where !unlinkedAddresses.isEmpty {
             let points = polygonRings(from: parcel.geometry).flatMap { $0 }.filter { $0.count >= 2 && $0[0].isFinite && $0[1].isFinite }
             guard let minX = points.map({ $0[0] }).min(), let maxX = points.map({ $0[0] }).max(),
                   let minY = points.map({ $0[1] }).min(), let maxY = points.map({ $0[1] }).max() else { continue }
@@ -3520,7 +3656,7 @@ final class MapLayerManager {
             } }
         }
         var inferredAddressesByParcel: [Int: Set<UUID>] = [:]
-        for address in addresses {
+        for address in unlinkedAddresses {
             guard let rawId = address.properties.id ?? address.id, let id = UUID(uuidString: rawId),
                   (parcelIndicesByAddress[id] ?? []).isEmpty,
                   let point = address.geometry.asPoint, point.count >= 2,
@@ -3541,22 +3677,9 @@ final class MapLayerManager {
 
         var featureDictionaries: [[String: Any]] = []
 
-        for building in buildings {
+        for (building, buildingIdentifiers, linkedAddresses) in candidates {
             let gersId = (building.properties.canonicalBuildingIdentifier ?? building.id ?? "").lowercased()
             guard !gersId.isEmpty else { continue }
-            let buildingIdentifiers = normalizedBuildingIdentifiers(for: building)
-
-            let addressResolution = orderedAddressResolutionForTownhome(
-                buildingIdentifiers: buildingIdentifiers,
-                embeddedAddressIds: building.properties.addressUUIDs,
-                fallbackAddressId: building.properties.addressId,
-                addressesById: addressContextsById,
-                addressesByBuilding: addressesByBuilding,
-                orderedAddressIdsByBuilding: normalizedLinks
-            )
-            let linkedAddresses = addressResolution.addresses
-
-            guard shouldRenderTownhomeOverlay(for: linkedAddresses) else { continue }
 
             let polygons = polygonRings(from: building.geometry)
             guard !polygons.isEmpty else { continue }
@@ -3575,10 +3698,7 @@ final class MapLayerManager {
             let roofOverlayBase = height + Self.townhomeOverlayHeightLift
             let overlayHeight = roofOverlayBase + Self.townhomeOverlayPlateThickness
             let dividerHeight = overlayHeight + Self.townhomeDividerLineLift
-            let reverseSliceOrder = shouldReverseTownhomeSliceOrder(
-                polygons: polygons,
-                addresses: linkedAddresses
-            )
+            let sliceIndices = townhomeSliceIndices(polygons: polygons, addresses: linkedAddresses)
 
             let parcelIndices = Set(linkedAddresses.flatMap { parcelIndicesByAddress[$0.id] ?? [] }).sorted()
             let relevantParcels = parcelIndices.map { index -> ParcelFeature in
@@ -3589,9 +3709,12 @@ final class MapLayerManager {
                         addressIds: (addressIdsByParcelIndex[index] ?? []).map(\.uuidString)))
             }
             let allAddressIds = linkedAddresses.map(\.id)
+            guard linkedAddresses.count > 1 || !relevantParcels.isEmpty else { continue }
             let completeSegments = parcelAlignedTownhomeSegments(
                 buildingPolygons: polygons, addressIds: allAddressIds, parcels: relevantParcels
             )
+            // A single address covering the roof already gets its status from the building layer.
+            if linkedAddresses.count == 1, completeSegments != nil { continue }
             // Preserve known parcel boundaries even when another home is unlinked
             // or the parcel and building datasets have a small coverage gap.
             let uniquelyLinkedIds = allAddressIds.filter { id in
@@ -3604,7 +3727,7 @@ final class MapLayerManager {
             ))
             let hasParcelEvidence = !relevantParcels.isEmpty
             for (index, address) in linkedAddresses.enumerated() {
-                let sliceIndex = reverseSliceOrder ? linkedAddresses.count - index - 1 : index
+                let sliceIndex = sliceIndices[address.id] ?? index
                 let startFraction = Double(sliceIndex) / Double(linkedAddresses.count)
                 let endFraction = Double(sliceIndex + 1) / Double(linkedAddresses.count)
 
@@ -3701,6 +3824,22 @@ final class MapLayerManager {
 
     /// Remove superseded editable markers as well as excluding their PMTiles
     /// features. Partial upserts otherwise leave a stale second pin on the lot.
+    /// Publish only the changed points and labels; the full relationship refresh
+    /// can follow without delaying feedback for a tap-to-place edit.
+    func moveAddressPinsImmediately(_ addresses: [AddressFeature]) throws {
+        guard let mapView else { throw NSError(domain: "AddressOverlay", code: 1) }
+        let ids = Set(addresses.compactMap { ($0.properties.id ?? $0.id)?.lowercased() })
+        try upsertPlacedAddressFeatures(addresses: addresses, buildings: [], links: [:])
+        try diamondGeometryProvider.excludeCanonicalAddressesImmediately(ids, on: mapView)
+    }
+
+    func removeAddressPinsImmediately(_ ids: Set<String>) {
+        guard let mapView, !ids.isEmpty else { return }
+        removePlacedAddressFeatures(ids)
+        do { try diamondGeometryProvider.excludeCanonicalAddressesImmediately(ids, on: mapView) }
+        catch { print("[MapLayer] Could not hide tile pins immediately: \(error)") }
+    }
+
     func removePlacedAddressFeatures(_ ids: Set<String>) {
         guard let map = mapView?.mapboxMap, !ids.isEmpty else { return }
         let normalized = Set(ids.map { $0.lowercased() })
@@ -3837,20 +3976,20 @@ final class MapLayerManager {
                       let type = geometry["type"] as? String else { return false }
                 return type == "Polygon" || type == "MultiPolygon"
             }.count
-            let manualPinPointCount = renderedFeatures.filter { feature in
+            let manualPinCount = renderedFeatures.filter { feature in
                 guard let geometry = feature["geometry"] as? [String: Any],
-                      geometry["type"] as? String == "Point",
+                      geometry["type"] as? String == "Polygon",
                       let properties = feature["properties"] as? [String: Any] else { return false }
                 return Self.isManualPinMarkerProperties(properties)
             }.count
-            print("🔍 [MapLayer] Address render source: \(pointCount) points → \(polygonCount) extrusion polygon(s), \(manualPinPointCount) manual pin model point(s)")
-            if polygonCount == 0, manualPinPointCount == 0, pointCount > 0 {
+            print("🔍 [MapLayer] Address render source: \(pointCount) points → \(polygonCount) extrusion polygon(s), \(manualPinCount) manual round marker(s)")
+            if polygonCount == 0, manualPinCount == 0, pointCount > 0 {
                 print("⚠️ [MapLayer] No circle polygons produced; check Point geometry in address GeoJSON")
             }
             let geoJSON = try JSONDecoder().decode(GeoJSONObject.self, from: polygonData)
             addressOverlayFeatureIDs = Set(renderedFeatures.compactMap { ($0["id"] as? String)?.lowercased() })
             mapView.mapboxMap.updateGeoJSONSource(withId: Self.addressesSourceId, geoJSON: geoJSON)
-            if manualPinPointCount > 0 {
+            if manualPinCount > 0 {
                 ensureManualPinLayers()
                 print(
                     "🔍 [MapLayer] Manual pin layers presence base=\(mapView.mapboxMap.layerExists(withId: Self.manualPinBaseLayerId)) " +
@@ -3863,7 +4002,7 @@ final class MapLayerManager {
             replayCachedAddressFeatureStates(reason: "geojson_addresses_update", featureIDs: Set(renderedFeatures.compactMap { ($0["id"] as? String)?.lowercased() }))
             let renderedFeatureCount = renderedFeatures.count
             if renderedFeatureCount > 0 {
-                print("✅ [MapLayer] Updated addresses source (\(Self.addressesSourceId)) features=\(renderedFeatureCount) polygons=\(polygonCount) manualPins=\(manualPinPointCount) (layer minZoom=\(Self.addressMarkersLayerMinZoom))")
+                print("✅ [MapLayer] Updated addresses source (\(Self.addressesSourceId)) features=\(renderedFeatureCount) polygons=\(polygonCount) manualPins=\(manualPinCount) (layer minZoom=\(Self.addressMarkersLayerMinZoom))")
             } else {
                 print("✅ [MapLayer] Updated addresses source (\(Self.addressesSourceId)) features=0")
             }
@@ -3888,7 +4027,6 @@ final class MapLayerManager {
                 $0.visibility = .constant(visibility)
             }
         }
-
         for id in ["farm-live-address-numbers", "farm-live-address-numbers-shadow"] where mapView.mapboxMap.layerExists(withId: id) {
             try? mapView.mapboxMap.updateLayer(withId: id, type: SymbolLayer.self) {
                 $0.symbolZOffset = .expression(Self.addressNumberElevationExpression(isAddressMode: addressExtrusionsVisible))
@@ -3896,8 +4034,8 @@ final class MapLayerManager {
         }
 
         for layerId in [Self.manualPinBaseLayerId, Self.manualPinLayerId] where mapView.mapboxMap.layerExists(withId: layerId) {
-            try? mapView.mapboxMap.updateLayer(withId: layerId, type: ModelLayer.self) {
-                $0.visibility = .constant(.visible)
+            try? mapView.mapboxMap.updateLayer(withId: layerId, type: FillExtrusionLayer.self) {
+                $0.visibility = .constant(.none)
             }
         }
     }
@@ -4053,7 +4191,8 @@ final class MapLayerManager {
         guard mapView.mapboxMap.layerExists(withId: Self.addressNumbersLayerId) else { return }
 
         do {
-            for layerId in [Self.addressNumbersLayerId, Self.addressNumbersLayerId + "-shadow"] {
+            for layerId in [Self.addressNumbersLayerId, Self.addressNumbersLayerId + "-shadow"]
+                where mapView.mapboxMap.layerExists(withId: layerId) {
                 try mapView.mapboxMap.updateLayer(withId: layerId, type: SymbolLayer.self) {
                     $0.visibility = .constant(isVisible ? .visible : .none)
                 }
@@ -4111,7 +4250,7 @@ final class MapLayerManager {
         }
 
         for layerId in [Self.manualPinBaseLayerId, Self.manualPinLayerId] where map.layerExists(withId: layerId) {
-            try? map.updateLayer(withId: layerId, type: ModelLayer.self) {
+            try? map.updateLayer(withId: layerId, type: FillExtrusionLayer.self) {
                 $0.minZoom = addressMinZoom
             }
         }
@@ -4475,7 +4614,7 @@ final class MapLayerManager {
             identifiers.insert(key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         }
         let points = addresses.compactMap { CampaignTargetResolver.coordinate(for: $0.geometry) }
-        let capRadius = 1.62 * 3.0 * manualPinModelScale
+        let capRadius = 2.0
         return buildings.filter { building in
             let aliases = normalizedBuildingIdentifiers(for: building)
             if aliases.contains(where: { identifiers.contains($0) }) ||
@@ -4660,7 +4799,7 @@ final class MapLayerManager {
             } else if let linkedBuilding {
                 let totalAddresses = linkedAddressCount(for: linkedBuilding)
                 let addressIndex = addressUUID.flatMap { uuid in
-                    linkedBuilding.orderedAddressIds.firstIndex(of: uuid)
+                    linkedBuilding.sliceIndices[uuid] ?? linkedBuilding.orderedAddressIds.firstIndex(of: uuid)
                 } ?? 0
                 if keepSingleAddressCoordinate {
                     resolvedCoordinate = baseCoordinate
@@ -4796,7 +4935,7 @@ final class MapLayerManager {
                 let totalAddresses = linkedAddressCount(for: linkedBuilding)
                 let addressIndex = directAddressId
                     .flatMap(UUID.init(uuidString:))
-                    .flatMap { linkedBuilding.orderedAddressIds.firstIndex(of: $0) }
+                    .flatMap { linkedBuilding.sliceIndices[$0] ?? linkedBuilding.orderedAddressIds.firstIndex(of: $0) }
                     ?? 0
                 coordinate = preferredLabelCoordinate(
                     building: linkedBuilding,
@@ -4928,12 +5067,13 @@ final class MapLayerManager {
         let centroid: CLLocationCoordinate2D
         let polygons: [[[Double]]]
         let orderedAddressIds: [UUID]
+        let sliceIndices: [UUID: Int]
         let addressCount: Int
         let height: Double
         let usesExplicitAddressIds: Bool
     }
 
-    private static func labelBuildingContexts(
+    private nonisolated static func labelBuildingContexts(
         buildings: [BuildingFeature],
         addresses: [AddressFeature],
         orderedAddressIdsByBuilding: [String: [UUID]],
@@ -4946,6 +5086,7 @@ final class MapLayerManager {
         }
 
         let normalizedLinks = normalizedOrderedAddressIdsByBuilding(orderedAddressIdsByBuilding)
+        let addressContexts = overlayAddressContextsById(addresses)
         return buildings.compactMap { building in
             guard let centroid = CampaignTargetResolver.coordinate(for: building.geometry) else { return nil }
             let polygons = polygonRings(from: building.geometry)
@@ -4994,6 +5135,8 @@ final class MapLayerManager {
                 centroid: centroid,
                 polygons: polygons,
                 orderedAddressIds: orderedAddressIds,
+                sliceIndices: townhomeSliceIndices(polygons: polygons,
+                    addresses: orderedAddressIds.compactMap { addressContexts[$0] }),
                 addressCount: addressCount,
                 height: max(
                     building.properties.heightM ?? building.properties.height,
@@ -5054,7 +5197,7 @@ final class MapLayerManager {
     private static func manualPinCapOverlapsRoof(coordinate: CLLocationCoordinate2D, ring: [[Double]]) -> Bool {
         if pointInPolygon(longitude: coordinate.longitude, latitude: coordinate.latitude, ring: ring) { return true }
         guard ring.count >= 3 else { return false }
-        let capRadius = 1.62 * 3.0 * Self.manualPinModelScale
+        let capRadius = 2.0
         let metersPerLatitudeDegree = 111_320.0
         let metersPerLongitudeDegree = metersPerLatitudeDegree * cos(coordinate.latitude * .pi / 180)
         for index in ring.indices {
@@ -5124,7 +5267,7 @@ final class MapLayerManager {
         return area / 2.0
     }
 
-    private static func pointInPolygon(longitude: Double, latitude: Double, ring: [[Double]]) -> Bool {
+    private nonisolated static func pointInPolygon(longitude: Double, latitude: Double, ring: [[Double]]) -> Bool {
         guard ring.count >= 3 else { return false }
 
         var isInside = false
@@ -5199,7 +5342,7 @@ final class MapLayerManager {
     }
     
     /// Convert GeoJSON FeatureCollection of Point features to Polygon features (circle rings) for fill extrusion
-    static func convertAddressPointsToCirclePolygons(_ pointGeoJSONData: Data, radiusMeters: Double = 2.7, height: Double = 10.8, segments: Int = 20) throws -> Data {
+    static func convertAddressPointsToCirclePolygons(_ pointGeoJSONData: Data, radiusMeters: Double = 2.0, height: Double = 5.5, segments: Int = 12) throws -> Data {
         guard let json = try JSONSerialization.jsonObject(with: pointGeoJSONData) as? [String: Any],
               let features = json["features"] as? [[String: Any]] else {
             print("🔍 [MapLayer] convertAddressPointsToCirclePolygons: no features array in GeoJSON")
@@ -5211,23 +5354,11 @@ final class MapLayerManager {
         let earth = 6_378_137.0
         var polygonFeatures: [[String: Any]] = []
         var skipped = 0
-        var preservedManualPins = 0
         
         for feature in features {
             guard let geom = feature["geometry"] as? [String: Any] else { skipped += 1; continue }
             guard geom["type"] as? String == "Point" else { skipped += 1; continue }
             let originalProps = (feature["properties"] as? [String: Any]) ?? [:]
-            if isManualPinMarkerProperties(originalProps) {
-                var manualPinFeature = feature
-                var manualPinProperties = originalProps
-                manualPinProperties["feature_type"] = "manual_pin"
-                manualPinProperties["source"] = "manual_pin"
-                manualPinProperties["label_visibility_mode"] = "address_mode_only"
-                manualPinFeature["properties"] = manualPinProperties
-                polygonFeatures.append(manualPinFeature)
-                preservedManualPins += 1
-                continue
-            }
             guard let coordsAny = geom["coordinates"],
                   let coords = pointCoordinatesFromAny(coordsAny), coords.count >= 2 else {
                 skipped += 1
@@ -5252,7 +5383,16 @@ final class MapLayerManager {
             }
             guard ring.count == segments + 1 else { continue }
             var props = originalProps
-            props["height"] = height.isFinite ? height : 10.8
+            props["height"] = height.isFinite ? height : addressMarkerExtrusionHeight
+            if isManualPinMarkerProperties(originalProps) {
+                // Normalize only the render copy; preserve saved provenance and
+                // identity for address editing, undo, and parcel matching.
+                props["feature_type"] = "manual_pin"
+                let elevation = (originalProps["manual_pin_translation"] as? [Double])?.last ?? 0
+                let base = elevation.isFinite ? max(0, elevation) : 0
+                props["min_height"] = base
+                props["height"] = base + manualPinRenderedHeight
+            }
             // promoteId is "id" – ensure id is in properties and at root so setFeatureState can match (prefer address_id when present)
             var featureId: String?
             if let existing = props["id"] as? String, !existing.isEmpty {
@@ -5286,9 +5426,6 @@ final class MapLayerManager {
         if skipped > 0 {
             print("🔍 [MapLayer] convertAddressPointsToCirclePolygons: skipped \(skipped) features (not Point or bad coords)")
         }
-        if preservedManualPins > 0 {
-            print("✅ [MapLayer] Preserved \(preservedManualPins) manual pin point feature(s) for 3D model layer")
-        }
         let collection: [String: Any] = [
             "type": "FeatureCollection",
             "features": polygonFeatures
@@ -5315,6 +5452,8 @@ final class MapLayerManager {
     /// Update campaign parcel polygons with campaign-scoped GeoJSON.
     func updateParcels(_ data: Data) {
         guard let mapView = mapView else { return }
+        let inputSignature = Self.sourceSignature(for: data)
+        guard lastParcelsSourceSignature == nil || lastParcelsInputSignature != inputSignature else { return }
 
         do {
             let decoder = JSONDecoder()
@@ -5327,10 +5466,14 @@ final class MapLayerManager {
             let filtered = ParcelFeatureCollection(type: "FeatureCollection", features: polygonOnly)
             let filteredData = try JSONEncoder().encode(filtered)
             let signature = Self.sourceSignature(for: filteredData)
-            guard lastParcelsSourceSignature != signature else { return }
+            guard lastParcelsSourceSignature != signature else {
+                lastParcelsInputSignature = inputSignature
+                return
+            }
             let geoJSON = try JSONDecoder().decode(GeoJSONObject.self, from: filteredData)
             mapView.mapboxMap.updateGeoJSONSource(withId: Self.parcelsSourceId, geoJSON: geoJSON)
             lastParcelsSourceSignature = signature
+            lastParcelsInputSignature = inputSignature
 
             if polygonOnly.count < collection.features.count {
                 print("✅ [MapLayer] Updated parcels source features=\(polygonOnly.count) filtered=\(collection.features.count - polygonOnly.count)")
@@ -5360,15 +5503,41 @@ final class MapLayerManager {
     
     /// Update a building's feature state for instant color change (no re-render).
     /// Uses lowercase featureId so it matches promoteId values in the source (buildings use lowercase gers_id).
-    static func cardEngagementBuildingLinks(
+    nonisolated static func cardEngagementBuildingLinks(
         buildings: [BuildingFeature], addresses: [AddressFeature],
         orderedAddressIdsByBuilding: [String: [UUID]]
     ) -> [UUID: Set<String>] {
+        // Engagement needs identity only. Label preparation also computes
+        // centroids and slice geometry for every roof in the territory.
+        var addressesByBuilding: [String: Set<UUID>] = [:]
+        for address in addresses {
+            guard let rawId = address.properties.id ?? address.id, let id = UUID(uuidString: rawId) else { continue }
+            let key = (address.properties.buildingGersId ?? address.properties.gersId ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            addressesByBuilding[key, default: []].insert(id)
+        }
+        let normalizedLinks = normalizedOrderedAddressIdsByBuilding(orderedAddressIdsByBuilding)
         var links: [UUID: Set<String>] = [:]
-        for building in labelBuildingContexts(buildings: buildings, addresses: addresses,
-                                              orderedAddressIdsByBuilding: orderedAddressIdsByBuilding) {
-            for address in building.orderedAddressIds {
-                links[address, default: []].formUnion(building.identifiers)
+        // Tile geometry can render before the matching local footprint is loaded.
+        for (identifier, ids) in normalizedLinks {
+            for address in ids {
+                links[address, default: []].insert(identifier)
+            }
+        }
+        let explicitlyLinkedAddresses = Set(links.keys)
+        for building in buildings {
+            let identifiers = normalizedBuildingIdentifiers(for: building)
+            let ids: Set<UUID>
+            if let explicit = explicitlyMappedAddressIds(for: identifiers, orderedAddressIdsByBuilding: normalizedLinks) {
+                ids = Set(explicit)
+            } else {
+                ids = Set(building.properties.addressUUIDs)
+                    .union(identifiers.flatMap { addressesByBuilding[$0] ?? [] })
+                    .union([building.properties.addressId].compactMap { $0 }.compactMap(UUID.init(uuidString:)))
+                    .subtracting(explicitlyLinkedAddresses)
+            }
+            for address in ids {
+                links[address, default: []].formUnion(identifiers)
             }
         }
         return links
@@ -5376,9 +5545,13 @@ final class MapLayerManager {
 
     func updateCardEngagement(_ rows: [BusinessCardEngagement]) {
         cardEngagementRows = rows
-        var buildings = Set(rows.compactMap { $0.building_id?.lowercased() })
+        var buildings = Set<String>()
         for row in rows {
-            buildings.formUnion(cardBuildingIdentifiersByAddress[row.address_id] ?? [])
+            if let current = cardBuildingIdentifiersByAddress[row.address_id] {
+                buildings.formUnion(current)
+            } else if let recorded = row.building_id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !recorded.isEmpty {
+                buildings.insert(recorded)
+            }
         }
         let addresses = Set(rows.map { $0.address_id.uuidString.lowercased() })
         for id in Set(buildingFeatureStateCache.keys).union(buildings) {
@@ -5483,7 +5656,15 @@ final class MapLayerManager {
         mapView: MapView,
         logSuccess: Bool
     ) {
-        let state = FarmCycleStyleScope.renderedState(state)
+        var state = FarmCycleStyleScope.renderedState(state)
+        if state["selected"] as? Bool == true {
+            // A linked address hides the roof highlight only when its own unit slice can show it.
+            let suppressionKey = state["farm_cycle"] == nil ? "suppress_selected_highlight" : "farm_suppress_selected_highlight"
+            let selectedUnitHasOverlay = selectedTownhomeAddressByBuilding[featureId].map {
+                townhomeOverlayFeatureIdsByBuildingIdentifier[featureId]?.contains($0) == true
+            } ?? false
+            state[suppressionKey] = (state[suppressionKey] as? Bool == true) || selectedUnitHasOverlay
+        }
         if featureStateSourceExists(Self.buildingsSourceId, on: mapView.mapboxMap) {
             mapView.mapboxMap.setFeatureState(
                 sourceId: Self.buildingsSourceId,
@@ -5753,16 +5934,14 @@ final class MapLayerManager {
             }
             var state = buildingFeatureStateCache[featureId] ?? [:]
             state["selected"] = isSelected
-            if isSelected {
-                state["suppress_selected_highlight"] = false
-                if state["farm_cycle"] != nil { state["farm_suppress_selected_highlight"] = false }
-            }
             buildingFeatureStateCache[featureId] = state
             applyBuildingFeatureState(featureId: featureId, state: state, mapView: mapView, logSuccess: false)
         }
 
         var overlayFeatureIds = overlayFeatureIds(forBuildingIdentifiers: featureIds)
         if isSelected, let addressId {
+            // Switching units in the same roof must clear the previous slice first.
+            applyTownhomeOverlaySelection(featureIds: overlayFeatureIds, isSelected: false, mapView: mapView)
             overlayFeatureIds = overlayFeatureIds.filter { $0.lowercased() == addressId.uuidString.lowercased() }
         }
         applyTownhomeOverlaySelection(featureIds: overlayFeatureIds, isSelected: isSelected, mapView: mapView)
@@ -5789,14 +5968,8 @@ final class MapLayerManager {
                 ring.circlePitchAlignment = .constant(.viewport)
                 try map.addLayer(ring)
             }
-            let data: GeoJSONObject
-            if let coordinate {
-                let encoded = try Self.pointFeatureCollectionData(coordinate: coordinate, id: "selected-address", properties: [:])
-                data = try JSONDecoder().decode(GeoJSONObject.self, from: encoded)
-            } else {
-                data = .featureCollection(FeatureCollection(features: []))
-            }
-            map.updateGeoJSONSource(withId: sourceID, geoJSON: data)
+            let features = coordinate.map { [Feature(geometry: .point(Point($0)))] } ?? []
+            map.updateGeoJSONSource(withId: sourceID, geoJSON: .featureCollection(FeatureCollection(features: features)))
         } catch {
             print("Unable to show address selection: \(error)")
         }
@@ -5935,7 +6108,7 @@ final class MapLayerManager {
             (Self.parcelsLineLayerId, "line-color", false),
             (VectorTileDiamondGeometryProvider.parcelFillLayerId, "fill-color", false),
             (VectorTileDiamondGeometryProvider.parcelLineLayerId, "line-color", false),
-            (Self.manualPinLayerId, "model-color", false),
+            (Self.manualPinBaseLayerId, "fill-extrusion-color", false),
             (VectorTileDiamondGeometryProvider.buildingFillLayerId, "fill-extrusion-color", false),
             (VectorTileDiamondGeometryProvider.addressCircleLayerId, "fill-extrusion-color", false),
             (VectorTileDiamondGeometryProvider.addressCircleLayerId, "circle-color", false)
@@ -6251,7 +6424,7 @@ final class MapLayerManager {
         }
     }
 
-    private static func orderedAddressResolutionForTownhome(
+    private nonisolated static func orderedAddressResolutionForTownhome(
         buildingIdentifiers: [String],
         embeddedAddressIds: [UUID],
         fallbackAddressId: String?,
@@ -6311,7 +6484,7 @@ final class MapLayerManager {
         )
     }
 
-    private static func explicitlyMappedAddressIds(
+    private nonisolated static func explicitlyMappedAddressIds(
         for buildingIdentifiers: [String],
         orderedAddressIdsByBuilding: [String: [UUID]]
     ) -> [UUID]? {
@@ -6331,7 +6504,7 @@ final class MapLayerManager {
         return foundExplicitEntry ? dedupePreservingOrder(mappedIds) : nil
     }
 
-    private static func normalizedOrderedAddressIdsByBuilding(
+    private nonisolated static func normalizedOrderedAddressIdsByBuilding(
         _ orderedAddressIdsByBuilding: [String: [UUID]]
     ) -> [String: [UUID]] {
         var normalized: [String: [UUID]] = [:]
@@ -6347,7 +6520,7 @@ final class MapLayerManager {
         return normalized
     }
 
-    private static func overlayAddressContextsById(_ addresses: [AddressFeature]) -> [UUID: OverlayAddressContext] {
+    private nonisolated static func overlayAddressContextsById(_ addresses: [AddressFeature]) -> [UUID: OverlayAddressContext] {
         var contexts: [UUID: OverlayAddressContext] = [:]
         for feature in addresses {
             guard let idString = feature.properties.id ?? feature.id,
@@ -6401,11 +6574,21 @@ final class MapLayerManager {
     }
 #endif
 
-    private static func shouldRenderTownhomeOverlay(for addresses: [OverlayAddressContext]) -> Bool {
-        Set(addresses.map(\.id)).count >= Self.townhomeOverlayMinimumUnitCount
+    private nonisolated static func shouldRenderTownhomeOverlay(for addresses: [OverlayAddressContext]) -> Bool {
+        // Apartment units at one civic address are a shared building, not
+        // side-by-side townhomes. Keep their separate records in the unit list.
+        let hasUnits = addresses.contains { address in
+            !(address.unit ?? "").isEmpty || BuildingUnitLabels.unit(in: address.formatted ?? "") != nil
+        }
+        let civicAddresses = Set(addresses.compactMap { address -> String? in
+            guard let formatted = address.formatted, !formatted.isEmpty else { return nil }
+            return BuildingUnitLabels.baseAddress(formatted).lowercased()
+        })
+        if hasUnits && civicAddresses.count == 1 { return false }
+        return Set(addresses.map(\.id)).count >= Self.townhomeOverlayMinimumUnitCount
     }
 
-    private static func deduplicatedOverlayAddressesForDisplay(_ addresses: [OverlayAddressContext]) -> [OverlayAddressContext] {
+    private nonisolated static func deduplicatedOverlayAddressesForDisplay(_ addresses: [OverlayAddressContext]) -> [OverlayAddressContext] {
         guard addresses.count > 1 else { return addresses }
 
         var orderedKeys: [String] = []
@@ -6419,7 +6602,7 @@ final class MapLayerManager {
         return orderedKeys.compactMap { keyedAddresses[$0] }
     }
 
-    private static func normalizedBuildingIdentifiers(for building: BuildingFeature) -> [String] {
+    private nonisolated static func normalizedBuildingIdentifiers(for building: BuildingFeature) -> [String] {
         let rawValues = building.properties.buildingIdentifierCandidates.map(Optional.some) + [
             building.id,
             building.properties.id,
@@ -6488,7 +6671,7 @@ final class MapLayerManager {
         .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func normalizedAddressIdentity(for address: OverlayAddressContext) -> String {
+    private nonisolated static func normalizedAddressIdentity(for address: OverlayAddressContext) -> String {
         AddressMatcher.identity(
             houseNumber: address.houseNumber,
             streetName: address.streetName,
@@ -6526,7 +6709,7 @@ final class MapLayerManager {
         return (number, suffix)
     }
 
-    private static func dedupePreservingOrder(_ ids: [UUID]) -> [UUID] {
+    private nonisolated static func dedupePreservingOrder(_ ids: [UUID]) -> [UUID] {
         var seen = Set<UUID>()
         var result: [UUID] = []
         for id in ids where seen.insert(id).inserted {
@@ -6535,7 +6718,7 @@ final class MapLayerManager {
         return result
     }
 
-    private static func overlaySegmentStatus(for status: AddressStatus?) -> String {
+    private nonisolated static func overlaySegmentStatus(for status: AddressStatus?) -> String {
         guard let status else { return "not_visited" }
         switch status {
         case .talked:
@@ -6557,7 +6740,7 @@ final class MapLayerManager {
         }
     }
 
-    private static func overlayVisitOwner(
+    private nonisolated static func overlayVisitOwner(
         for row: AddressStatusRow?,
         currentUserId: UUID?
     ) -> String {
@@ -6574,7 +6757,7 @@ final class MapLayerManager {
         }
     }
 
-    private static func polygonRings(from geometry: MapFeatureGeoJSONGeometry) -> [[[Double]]] {
+    private nonisolated static func polygonRings(from geometry: MapFeatureGeoJSONGeometry) -> [[[Double]]] {
         if let polygon = geometry.asPolygon, let outerRing = cleanedOuterRing(polygon.first) {
             return [outerRing]
         }
@@ -6586,7 +6769,7 @@ final class MapLayerManager {
         return []
     }
 
-    private static func cleanedOuterRing(_ ring: [[Double]]?) -> [[Double]]? {
+    private nonisolated static func cleanedOuterRing(_ ring: [[Double]]?) -> [[Double]]? {
         guard var ring, ring.count >= 4 else { return nil }
         if ring.first == ring.last {
             ring.removeLast()
@@ -6596,7 +6779,7 @@ final class MapLayerManager {
         return ring
     }
 
-    private static func coordinate(for geometry: MapFeatureGeoJSONGeometry) -> CLLocationCoordinate2D? {
+    private nonisolated static func coordinate(for geometry: MapFeatureGeoJSONGeometry) -> CLLocationCoordinate2D? {
         if let point = geometry.asPoint, point.count >= 2 {
             return CLLocationCoordinate2D(latitude: point[1], longitude: point[0])
         }
@@ -6611,7 +6794,30 @@ final class MapLayerManager {
         return nil
     }
 
-    private static func shouldReverseTownhomeSliceOrder(
+    /// A relationship list is not necessarily in roof order. Use each saved
+    /// address position so its label, status and selection share the same slice.
+    /// Coincident/partial pins retain the established ordering fallback.
+    private nonisolated static func townhomeSliceIndices(
+        polygons: [[[Double]]], addresses: [OverlayAddressContext]
+    ) -> [UUID: Int] {
+        let reverse = shouldReverseTownhomeSliceOrder(polygons: polygons, addresses: addresses)
+        let fallback = Dictionary(uniqueKeysWithValues: addresses.enumerated().map {
+            ($0.element.id, reverse ? addresses.count - $0.offset - 1 : $0.offset)
+        })
+        guard addresses.count > 1, let axis = townhomeSliceAxis(for: polygons) else { return fallback }
+        let projected = addresses.compactMap { address -> (id: UUID, u: Double)? in
+            guard let coordinate = address.coordinate else { return nil }
+            let u = axis.rotatedPoint(for: coordinate).u
+            return u.isFinite ? (address.id, u) : nil
+        }.sorted { $0.u < $1.u }
+        guard projected.count == addresses.count,
+              zip(projected, projected.dropFirst()).allSatisfy({ abs($0.u - $1.u) > 0.05 }) else {
+            return fallback
+        }
+        return Dictionary(uniqueKeysWithValues: projected.enumerated().map { ($0.element.id, $0.offset) })
+    }
+
+    private nonisolated static func shouldReverseTownhomeSliceOrder(
         polygons: [[[Double]]],
         addresses: [OverlayAddressContext]
     ) -> Bool {
@@ -6640,11 +6846,11 @@ final class MapLayerManager {
     // Clip the original footprint against each linked parcel. Accept the result
     // only when each address has one distinct parcel and the parcels
     // cover the footprint without overlap. Otherwise retain the established split.
-    static func parcelAlignedTownhomeSegments(
+    nonisolated static func parcelAlignedTownhomeSegments(
         buildingPolygons: [[[Double]]], addressIds: [UUID], parcels: [ParcelFeature],
         allowPartialSingleParcel: Bool = false
     ) -> [UUID: [[[Double]]]]? {
-        guard (addressIds.count >= 2 || (allowPartialSingleParcel && addressIds.count == 1)),
+        guard !addressIds.isEmpty,
               Set(addressIds).count == addressIds.count,
               let origin = buildingPolygons.first?.first, origin.count >= 2 else { return nil }
         let targetIds = Set(addressIds)
@@ -6778,7 +6984,7 @@ final class MapLayerManager {
                         let distance = abs((p.x-a.x)*dy - (p.y-a.y)*dx) / sqrt(length2)
                         if distance <= 2.5 / scale { onEdge.append((max(0, min(1, t)), candidate)) }
                     }
-                    onEdge.sort { $0.0 < $1.0 }
+                    onEdge.sort { $0.0 == $1.0 ? $0.1.precedes($1.1) : $0.0 < $1.0 }
                     for i in 0..<max(0, onEdge.count - 1) {
                         let first = onEdge[i].1, second = onEdge[i+1].1
                         guard first != second else { continue }
@@ -6798,7 +7004,7 @@ final class MapLayerManager {
             }
             guard !next.isEmpty else { return nil }
             var rings: [[[Double]]] = []
-            while let start = next.keys.first {
+            while let start = next.keys.min(by: { $0.precedes($1) }) {
                 var current = start
                 var ring: [Pt] = []
                 repeat {
@@ -6892,7 +7098,7 @@ final class MapLayerManager {
         return result
     }
 
-    private static func slicedPolygons(
+    private nonisolated static func slicedPolygons(
         polygons: [[[Double]]],
         startFraction: Double,
         endFraction: Double
@@ -6932,7 +7138,7 @@ final class MapLayerManager {
         return clippedPolygons.isEmpty ? nil : clippedPolygons
     }
 
-    private static func townhomeDividerLineStrings(
+    private nonisolated static func townhomeDividerLineStrings(
         polygons: [[[Double]]],
         unitCount: Int
     ) -> [[[Double]]] {
@@ -7012,7 +7218,7 @@ final class MapLayerManager {
         return lines
     }
 
-    private static func townhomeSliceAxis(for polygons: [[[Double]]]) -> TownhomeSliceAxis? {
+    private nonisolated static func townhomeSliceAxis(for polygons: [[[Double]]]) -> TownhomeSliceAxis? {
         let center = projectedCenter(for: polygons)
         let metersPerLat = 111_320.0
         let metersPerLon = max(cos(center.lat * .pi / 180.0) * metersPerLat, 0.0001)
@@ -7050,7 +7256,7 @@ final class MapLayerManager {
         )
     }
 
-    private static func projectedPolygons(
+    private nonisolated static func projectedPolygons(
         for polygons: [[[Double]]],
         axis: TownhomeSliceAxis
     ) -> [[ProjectedPoint]] {
@@ -7145,7 +7351,7 @@ final class MapLayerManager {
 
     /// Compute in local coordinates to avoid catastrophic cancellation on small roofs.
     /// Rings are exterior components (not holes), matching the townhome slice contract.
-    static func centroidCoordinate(for polygons: [[[Double]]]) -> CLLocationCoordinate2D? {
+    nonisolated static func centroidCoordinate(for polygons: [[[Double]]]) -> CLLocationCoordinate2D? {
         let rings = polygons.compactMap { polygon -> [[Double]]? in
             let ring = polygon.first == polygon.last ? Array(polygon.dropLast()) : polygon
             guard ring.count >= 3,
@@ -7218,14 +7424,14 @@ final class MapLayerManager {
         return bestCoordinate
     }
 
-    private static func projectedCenter(for polygons: [[[Double]]]) -> (lon: Double, lat: Double) {
+    private nonisolated static func projectedCenter(for polygons: [[[Double]]]) -> (lon: Double, lat: Double) {
         let points = polygons.flatMap { $0 }
         let lon = points.map { $0[0] }.reduce(0, +) / Double(max(points.count, 1))
         let lat = points.map { $0[1] }.reduce(0, +) / Double(max(points.count, 1))
         return (lon, lat)
     }
 
-    private static func principalAxisAngle(for points: [ProjectedPoint]) -> Double {
+    private nonisolated static func principalAxisAngle(for points: [ProjectedPoint]) -> Double {
         let meanX = points.map(\.x).reduce(0, +) / Double(points.count)
         let meanY = points.map(\.y).reduce(0, +) / Double(points.count)
 
@@ -7243,7 +7449,7 @@ final class MapLayerManager {
         return 0.5 * atan2(2 * sxy, sxx - syy)
     }
 
-    private static func clipPolygon(_ polygon: [RotatedPoint], minU: Double, maxU: Double) -> [RotatedPoint] {
+    private nonisolated static func clipPolygon(_ polygon: [RotatedPoint], minU: Double, maxU: Double) -> [RotatedPoint] {
         let afterMin = clipAgainstBoundary(
             polygon,
             isInside: { $0.u >= minU },
@@ -7260,7 +7466,7 @@ final class MapLayerManager {
         )
     }
 
-    private static func clipAgainstBoundary(
+    private nonisolated static func clipAgainstBoundary(
         _ polygon: [RotatedPoint],
         isInside: (RotatedPoint) -> Bool,
         intersection: (RotatedPoint, RotatedPoint) -> RotatedPoint
@@ -7289,7 +7495,7 @@ final class MapLayerManager {
         return removeAdjacentDuplicatePoints(output)
     }
 
-    private static func intersect(previous: RotatedPoint, current: RotatedPoint, boundaryU: Double) -> RotatedPoint {
+    private nonisolated static func intersect(previous: RotatedPoint, current: RotatedPoint, boundaryU: Double) -> RotatedPoint {
         let deltaU = current.u - previous.u
         guard abs(deltaU) > 0.000001 else {
             return RotatedPoint(u: boundaryU, v: current.v)
@@ -7302,7 +7508,7 @@ final class MapLayerManager {
         )
     }
 
-    private static func removeAdjacentDuplicatePoints(_ points: [RotatedPoint]) -> [RotatedPoint] {
+    private nonisolated static func removeAdjacentDuplicatePoints(_ points: [RotatedPoint]) -> [RotatedPoint] {
         var cleaned: [RotatedPoint] = []
         for point in points {
             if let last = cleaned.last,

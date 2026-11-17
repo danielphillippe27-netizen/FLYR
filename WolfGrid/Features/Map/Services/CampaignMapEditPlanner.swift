@@ -65,6 +65,17 @@ enum CampaignMapEditPlanner {
         }
         return found
     }
+    /// Put another door on a shared footprint without reassigning either parcel.
+    static func stackAddress(addressId: String, buildingId: String, state: CampaignMapEditState,
+                             sourceRevision: String?) -> CampaignMapEditChange {
+        let item = CampaignMapItem(.address, addressId)
+        var value = CampaignMapEdits.value(for: item, in: state)
+        value.buildingLinkSet = true
+        value.buildingId = buildingId.lowercased()
+        value.sourceRevision = sourceRevision
+        return .init(item, value: value)
+    }
+
     /// Replace all placement relationships, including an explicit unlink when no parcel contains the point.
     static func addressPlacement(addressId: String, coordinate: CLLocationCoordinate2D,
                                  buildingId: String?, parcelId: String?, state: CampaignMapEditState,
@@ -185,6 +196,20 @@ enum CampaignMapEditPlanner {
             return center(address.geometry).map { contains(parcel.geometry, $0) } == true
         }
     }
+    static func pinVisibility(_ items: Set<CampaignMapItem>, hidden: Bool, state: CampaignMapEditState) throws -> CampaignMapEditProposal {
+        guard !items.isEmpty, items.count <= 500, items.allSatisfy({ $0.kind == .address }) else {
+            throw CampaignMapEditError.invalidSelection
+        }
+        let changes = items.sorted { $0.id < $1.id }.map { item in
+            var value = CampaignMapEdits.value(for: item, in: state)
+            value.hidden = hidden ? true : nil
+            return CampaignMapEditChange(item, value: value == CampaignMapEditValue() ? nil : value)
+        }
+        let pins = items.count == 1 ? "Pin" : "Pins"
+        return .init(title: "\(hidden ? "Hide" : "Restore") \(pins.lowercased())",
+                     changes: changes, message: "\(pins) \(hidden ? "hidden from the campaign map" : "restored").")
+    }
+
     static func deletion(_ items: Set<CampaignMapItem>, snapshot: CampaignMapEditSnapshot, state: CampaignMapEditState) throws -> CampaignMapEditProposal {
         guard !items.isEmpty, items.count <= 500 else { throw CampaignMapEditError.invalidSelection }
         var values: [CampaignMapItem: CampaignMapEditValue] = [:]

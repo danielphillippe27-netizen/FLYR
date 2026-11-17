@@ -1,0 +1,26 @@
+{
+  "description": "Historical samples from the connected phone cache; not a controlled before/after session benchmark.",
+  "samples": [
+    {
+      "flow": "home_tap",
+      "phase": "handle_tap",
+      "count": 19,
+      "maximum_ms": 486,
+      "mean_ms": 205.58
+    },
+    {
+      "flow": "home_tap_card",
+      "phase": "load_local_building_data",
+      "count": 19,
+      "maximum_ms": 1479,
+      "mean_ms": 218.79
+    },
+    {
+      "flow": "farm_live",
+      "phase": "visible_targets_prepare",
+      "count": 3,
+      "maximum_ms": 2578,
+      "mean_ms": 1177.33
+    }
+  ]
+}

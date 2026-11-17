@@ -50,18 +50,16 @@ private actor MapBundleFetchDeduper {
     private var callbacks: [String: [@Sendable (CanonicalCampaignTiles) async -> Void]] = [:]
     private var publishedTiles: [String: CanonicalCampaignTiles] = [:]
 
-    private func key(_ campaignId: String, _ localSignature: String?) -> String {
+    nonisolated static func key(_ campaignId: String, _ localSignature: String?, allowPreparingTilesFallback: Bool) -> String {
         let signature = localSignature?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(campaignId.lowercased())|\(signature?.isEmpty == false ? signature! : "none")"
+        return "\(campaignId.lowercased())|\(signature?.isEmpty == false ? signature! : "none")|\(allowPreparingTilesFallback)"
     }
 
     func task(
-        for campaignId: String,
-        localSignature: String?,
+        for key: String,
         onTilesReady: (@Sendable (CanonicalCampaignTiles) async -> Void)?,
         creating createTask: () -> Task<CampaignMapBundleFetchResult, Error>
     ) -> (task: Task<CampaignMapBundleFetchResult, Error>, isExisting: Bool) {
-        let key = key(campaignId, localSignature)
         if let callback = onTilesReady {
             if let tiles = publishedTiles[key] { Task { await callback(tiles) } }
             else { callbacks[key, default: []].append(callback) }
@@ -72,15 +70,13 @@ private actor MapBundleFetchDeduper {
         return (task, false)
     }
 
-    func publish(_ tiles: CanonicalCampaignTiles, for campaignId: String, localSignature: String?) async {
-        let key = key(campaignId, localSignature)
+    func publish(_ tiles: CanonicalCampaignTiles, for key: String) async {
         publishedTiles[key] = tiles
         let listeners = callbacks.removeValue(forKey: key) ?? []
         for listener in listeners { await listener(tiles) }
     }
 
-    func clear(for campaignId: String, localSignature: String?) {
-        let key = key(campaignId, localSignature)
+    func clear(for key: String) {
         tasks.removeValue(forKey: key)
         callbacks.removeValue(forKey: key)
         publishedTiles.removeValue(forKey: key)
@@ -688,19 +684,23 @@ final class BuildingLinkService {
     func fetchCanonicalCampaignMapBundle(
         campaignId: String,
         localSignature: String?,
+        allowPreparingTilesFallback: Bool = false,
         onTilesReady: (@Sendable (CanonicalCampaignTiles) async -> Void)? = nil
     ) async throws -> CampaignMapBundleFetchResult {
+        let key = MapBundleFetchDeduper.key(
+            campaignId, localSignature, allowPreparingTilesFallback: allowPreparingTilesFallback
+        )
         let taskResult = await mapBundleFetchDeduper.task(
-            for: campaignId,
-            localSignature: localSignature,
+            for: key,
             onTilesReady: onTilesReady
         ) { [self] in
             Task { [self] in
                 try await fetchCanonicalCampaignMapBundleUncoalesced(
                     campaignId: campaignId,
                     localSignature: localSignature,
+                    allowPreparingTilesFallback: allowPreparingTilesFallback,
                     onTilesReady: { [mapBundleFetchDeduper] tiles in
-                        await mapBundleFetchDeduper.publish(tiles, for: campaignId, localSignature: localSignature)
+                        await mapBundleFetchDeduper.publish(tiles, for: key)
                     }
                 )
             }
@@ -716,12 +716,12 @@ final class BuildingLinkService {
         do {
             let result = try await taskResult.task.value
             if !taskResult.isExisting {
-                await mapBundleFetchDeduper.clear(for: campaignId, localSignature: localSignature)
+                await mapBundleFetchDeduper.clear(for: key)
             }
             return result
         } catch {
             if !taskResult.isExisting {
-                await mapBundleFetchDeduper.clear(for: campaignId, localSignature: localSignature)
+                await mapBundleFetchDeduper.clear(for: key)
             }
             throw error
         }
@@ -732,6 +732,7 @@ final class BuildingLinkService {
         localSignature: String?,
         preferTiles: Bool = true,
         tileAttempt: Int = 0,
+        allowPreparingTilesFallback: Bool = false,
         onTilesReady: (@Sendable (CanonicalCampaignTiles) async -> Void)? = nil
     ) async throws -> CampaignMapBundleFetchResult {
         let encodedCampaignId = encodedPathComponent(campaignId)
@@ -796,6 +797,24 @@ final class BuildingLinkService {
                 // Existing campaigns are deliberately outside the no-backfill rollout.
                 return try await fetchCanonicalCampaignMapBundleUncoalesced(campaignId: campaignId,
                     localSignature: localSignature, preferTiles: false, onTilesReady: onTilesReady)
+            }
+            if status == "preparing", allowPreparingTilesFallback, localSignature == nil, tileAttempt == 0 {
+                // Fresh campaigns already have a canonical field bundle when the tile worker starts.
+                // Use it for first draw, then let the regular refresh path adopt the completed package.
+                do {
+                    let initialMap = try await fetchCanonicalCampaignMapBundleUncoalesced(
+                        campaignId: campaignId, localSignature: nil, preferTiles: false
+                    )
+                    if case .bundle(let bundle) = initialMap,
+                       bundle.campaignId.caseInsensitiveCompare(campaignId) == .orderedSame,
+                       !bundle.addresses.features.isEmpty || !bundle.buildings.features.isEmpty || !bundle.parcels.features.isEmpty {
+                        PerfTrace.event("campaign_open", "first_draw_canonical_fallback", fields: ["campaign": campaignId])
+                        return initialMap
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    print("⚠️ [MAP_DEBUG] First-draw canonical fallback failed campaign=\(campaignId) error=\(error.localizedDescription)")
+                }
             }
             // A usable cached map can remain on screen while a replacement is
             // prepared; avoid keeping a rapid retry loop running for minutes.
@@ -1766,7 +1785,7 @@ final class BuildingLinkService {
         )
     }
 
-    private func mapboxReverseGeocodeCandidate(
+    func mapboxReverseGeocodeCandidate(
         at coordinate: CLLocationCoordinate2D
     ) async throws -> BuildingAddressCandidate? {
         let token = Config.mapboxAccessToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1871,12 +1890,14 @@ final class BuildingLinkService {
         buildingId: String,
         addressId: UUID
     ) async throws -> BuildingAddressMutationResponse {
-        try await unlinkAddressFromBuilding(
-            campaignId: campaignId,
-            buildingId: buildingId,
-            addressId: addressId,
-            deleteManualAddress: true
-        )
+        let normalizedBuildingId = buildingId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedBuildingId.isEmpty else { throw BuildingLinkError.fetchFailed }
+        let signature = await campaignRepository.getCampaignMapBundleMetadata(campaignId: campaignId)?.assetSignature
+        try await queuePinDeletion(campaignId: campaignId, addressId: addressId, operation: .unlinkAddressFromBuilding,
+            payload: UnlinkAddressFromBuildingOutboxPayload(campaignId: campaignId, buildingId: normalizedBuildingId,
+                addressId: addressId.uuidString, deleteManualAddress: true, baseBundleSignature: signature))
+        // The map already has the remaining IDs for this roof.
+        return .init(linkedAddressIds: [], deleted: true, includesLinkedAddressIds: false)
     }
 
     private func unlinkAddressFromBuilding(
@@ -2127,49 +2148,28 @@ final class BuildingLinkService {
     }
 
     func deleteManualAddress(campaignId: String, addressId: UUID) async throws {
-        _ = try await deleteAddress(campaignId: campaignId, addressId: addressId)
+        try await deleteAddress(campaignId: campaignId, addressId: addressId)
     }
 
-    @discardableResult
-    func deleteAddress(campaignId: String, addressId: UUID) async throws -> Bool {
-        let clientMutationId = UUID().uuidString
-        let occurredAt = OfflineDateCodec.string(from: Date())
+    func deleteAddress(campaignId: String, addressId: UUID) async throws {
         let baseRevision = await MainActor.run {
             SharedLiveCanvassingService.shared.manualPinsByAddressId[addressId]?.revision
         }
-        await campaignRepository.deleteAddressLocally(campaignId: campaignId, addressId: addressId.uuidString)
+        try await queuePinDeletion(campaignId: campaignId, addressId: addressId, operation: .deleteAddress,
+            payload: DeleteAddressOutboxPayload(campaignId: campaignId, addressId: addressId.uuidString,
+                baseRevision: baseRevision, occurredAt: OfflineDateCodec.string(from: Date())))
+    }
 
-        let awaitsCreation = await outboxRepository.hasUnsyncedManualAddressCreate(campaignId: campaignId, addressId: addressId)
-        if !NetworkMonitor.shared.isOnline || awaitsCreation {
-            try await enqueueDeleteAddress(
-                campaignId: campaignId,
-                addressId: addressId,
-                clientMutationId: clientMutationId,
-                baseRevision: baseRevision,
-                occurredAt: occurredAt
-            )
-            return false
+    private func queuePinDeletion<P: Encodable>(campaignId: String, addressId: UUID, operation: OutboxOperation, payload: P) async throws {
+        let id = "\(campaignId.lowercased()):\(addressId.uuidString.lowercased())"
+        guard let entry = OutboxRepository.makeEntry(entityType: "address", entityId: id, operation: operation,
+                                                     payload: payload, dependencyKey: "address:\(id)") else {
+            throw BuildingLinkError.fetchFailed
         }
-
-        do {
-            try await performRemoteDeleteAddress(
-                campaignId: campaignId,
-                addressId: addressId,
-                clientMutationId: clientMutationId,
-                baseRevision: baseRevision,
-                occurredAt: occurredAt
-            )
-            await CampaignDownloadService.shared.recordSuccessfulSync(campaignId: campaignId)
-            return true
-        } catch {
-            try await enqueueDeleteAddress(
-                campaignId: campaignId,
-                addressId: addressId,
-                clientMutationId: clientMutationId,
-                baseRevision: baseRevision,
-                occurredAt: occurredAt
-            )
-            return false
+        try await campaignRepository.deleteAddressAndEnqueue(campaignId: campaignId, addressId: addressId, entry: entry)
+        Task { @MainActor in
+            OfflineSyncCoordinator.shared.scheduleProcessOutbox()
+            await OfflineSyncCoordinator.shared.refreshPendingCount()
         }
     }
 
@@ -2670,37 +2670,6 @@ final class BuildingLinkService {
                 buildingId: buildingId
             ),
             dependencyKey: "building:\(campaignId.lowercased()):\(buildingId.lowercased())"
-        )
-        guard outboxId != nil else {
-            throw BuildingLinkError.fetchFailed
-        }
-        await OfflineSyncCoordinator.shared.refreshPendingCount()
-        if NetworkMonitor.shared.isOnline {
-            await MainActor.run {
-                OfflineSyncCoordinator.shared.scheduleProcessOutbox()
-            }
-        }
-    }
-
-    private func enqueueDeleteAddress(
-        campaignId: String,
-        addressId: UUID,
-        clientMutationId: String,
-        baseRevision: Int?,
-        occurredAt: String
-    ) async throws {
-        let outboxId = await outboxRepository.enqueue(
-            entityType: "address",
-            entityId: "\(campaignId.lowercased()):\(addressId.uuidString.lowercased())",
-            operation: .deleteAddress,
-            payload: DeleteAddressOutboxPayload(
-                campaignId: campaignId,
-                addressId: addressId.uuidString,
-                baseRevision: baseRevision,
-                occurredAt: occurredAt
-            ),
-            clientMutationId: clientMutationId,
-            dependencyKey: "address:\(campaignId.lowercased()):\(addressId.uuidString.lowercased())"
         )
         guard outboxId != nil else {
             throw BuildingLinkError.fetchFailed

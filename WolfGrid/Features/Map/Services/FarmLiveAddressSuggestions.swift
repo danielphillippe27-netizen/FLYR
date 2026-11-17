@@ -75,6 +75,18 @@ enum FarmLiveAddressNumberMatcher {
 }
 
 enum FarmLiveAddressGeometry {
+    static func linkedPins(_ addresses: [AddressFeature], buildings: [BuildingFeature]) -> [AddressFeature] {
+        let roofAddressIDs = Set(buildings.flatMap { $0.properties.addressUUIDs })
+        return addresses.filter { address in
+            if let building = CampaignMapEditPlanner.linkedBuilding(address),
+               !building.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               address.properties.hasBuildingLink != false {
+                return true
+            }
+            return UUID(uuidString: address.properties.id ?? address.id ?? "").map(roofAddressIDs.contains) ?? false
+        }
+    }
+
     static func intersects(_ geometry: MapFeatureGeoJSONGeometry, bounds: [Double]) -> Bool {
         guard bounds.count == 4 else { return false }
         let rings = geometry.asPolygon ?? geometry.asMultiPolygon?.flatMap { $0 } ?? []
@@ -208,11 +220,12 @@ enum FarmLiveAddressGeometry {
         }
         let point = CLLocationCoordinate2D(latitude: feature.geometry.coordinates[1], longitude: feature.geometry.coordinates[0])
         let inside = CampaignMapEditPlanner.contains(target.geometry, point)
-        guard inside || association?.uniquelyAssociates(point, with: target) == true else {
+        // A nearby result is not evidence that this property has that address.
+        guard inside else {
             PerfTrace.event("farm_live", "suggestion_rejected_outside_property")
             return nil
         }
-        PerfTrace.event("farm_live", inside ? "suggestion_accepted" : "suggestion_accepted_street_point")
+        PerfTrace.event("farm_live", "suggestion_accepted")
         let p = feature.properties
         return BuildingAddressCandidate(
             id: UUID(), candidateType: "reverse_geocode", isSynthetic: true,
@@ -344,7 +357,7 @@ final class FarmLiveAddressSuggestions: ObservableObject {
     }
     // The default campaign property view is zoom 16. Lookups and their labels
     // must activate together there, rather than silently waiting for another zoom.
-    static let minimumZoom: Double = 16
+    static let minimumZoom = PropertyAddressLabelPolicy.minimumZoom
     private static let sourceID = "farm-live-address-suggestions"
     private static let layerID = "farm-live-address-numbers"
     private static let pinSourceID = "farm-live-address-pins-source"
@@ -354,6 +367,7 @@ final class FarmLiveAddressSuggestions: ObservableObject {
     private var targets: [String: FarmLiveAddressTarget] = [:]
     private var visibleIDs = Set<String>()
     private var results: [String: BuildingAddressCandidate] = [:]
+    var hasSessionResults: Bool { !results.isEmpty }
     private var resultTimes: [String: TimeInterval] = [:]
     private var attempted = Set<String>()
     private var retryAfter: [String: Date] = [:]
@@ -401,27 +415,11 @@ final class FarmLiveAddressSuggestions: ObservableObject {
         scheduleRender()
     }
 
-    /// Start the row's lookups together while preserving the existing request limit.
-    func prefetch(_ input: [FarmLiveAddressTarget]) {
-        guard !closed else { return }
-        var priority: [String] = []
-        for target in input {
-            targets[target.id] = target
-            visibleIDs.insert(target.id)
-            guard results[target.id] == nil, !attempted.contains(target.id),
-                  running[target.id] == nil,
-                  (retryAfter[target.id] ?? .distantPast) <= Date(),
-                  !priority.contains(target.id) else { continue }
-            priority.append(target.id)
-        }
-        let priorityIDs = Set(priority)
-        queue.removeAll { priorityIDs.contains($0) }
-        queue.insert(contentsOf: priority, at: 0)
-        pump()
-    }
-
-    func resolve(_ target: FarmLiveAddressTarget) async -> BuildingAddressCandidate? {
+    func resolve(_ target: FarmLiveAddressTarget, online: Bool = true) async -> BuildingAddressCandidate? {
         guard !closed else { return nil }
+        // Reuse a number already fetched in this map session without starting
+        // an impossible network lookup when a property is tapped offline.
+        guard online else { return results[target.id] }
         targets[target.id] = target
         visibleIDs.insert(target.id)
         if !attempted.contains(target.id) && running[target.id] == nil {
@@ -435,22 +433,15 @@ final class FarmLiveAddressSuggestions: ObservableObject {
         return results[target.id]
     }
 
-    /// A lookup elsewhere in the viewport must not block an unrelated property.
-    /// Shared roofs wait for siblings; independent properties match on arrival.
-    func completedCandidates(for targets: [FarmLiveAddressTarget]) -> [(FarmLiveAddressTarget, BuildingAddressCandidate)]? {
-        let pending = targets.filter { !attempted.contains($0.id) }
-        let completed = targets.compactMap { target in results[target.id].map { (target, $0) } }
-        let readyIDs = FarmLiveAddressNumberMatcher.readyTargets(completed.map(\.0), pending: pending)
-        return readyIDs.isEmpty ? nil : completed
-    }
-
-    func readyTargetIDs(for targets: [FarmLiveAddressTarget]) -> Set<String> {
-        FarmLiveAddressNumberMatcher.readyTargets(
-            targets.filter { attempted.contains($0.id) && results[$0.id] != nil },
-            pending: targets.filter { !attempted.contains($0.id) })
-    }
-
     func candidate(for id: String) -> BuildingAddressCandidate? { results[id] }
+
+    func completedBuildingCandidates(for targets: [FarmLiveAddressTarget]) -> [(FarmLiveAddressTarget, BuildingAddressCandidate)] {
+        targets.compactMap { target in
+            guard target.parcelId == nil, target.buildingId != nil, let result = results[target.id] else { return nil }
+            return (target, result)
+        }
+    }
+
     func target(at point: CGPoint) -> FarmLiveAddressTarget? {
         guard let map, map.mapboxMap.cameraState.zoom >= Self.minimumZoom else { return nil }
         return publishedIDs.compactMap { id -> (FarmLiveAddressTarget, CGFloat)? in
@@ -477,10 +468,7 @@ final class FarmLiveAddressSuggestions: ObservableObject {
         }
         queue.removeAll { removed.contains($0) }
         pump()
-        // Clear the estimate before the real marker is queued, so the handoff
-        // cannot leave both markers visible until the next debounce tick.
-        renderTask?.cancel(); renderTask = nil
-        render()
+        scheduleRender()
     }
 
     func close() {
@@ -492,7 +480,35 @@ final class FarmLiveAddressSuggestions: ObservableObject {
         running.values.forEach { $0.cancel() }
         running.removeAll(); requestIDs.removeAll(); queue.removeAll(); results.removeAll()
         targets.removeAll(); resultTimes.removeAll(); attempted.removeAll(); retryAfter.removeAll(); visibleIDs.removeAll()
-        render(); map = nil; requestCount = 0; renderedSignature = nil; networkRetryAfter = .distantPast
+        render(); map = nil; renderedSignature = nil; requestCount = 0; networkRetryAfter = .distantPast
+    }
+
+    private func reverseURL(for target: FarmLiveAddressTarget, permanent: Bool) -> URL {
+        var url = URLComponents(string: "https://api.mapbox.com/search/geocode/v6/reverse")!
+        let point = target.lookupCoordinate ?? target.coordinate
+        url.queryItems = [
+            .init(name: "longitude", value: String(point.longitude)),
+            .init(name: "latitude", value: String(point.latitude)),
+            .init(name: "types", value: "address"), .init(name: "limit", value: "1"),
+            .init(name: "permanent", value: permanent ? "true" : "false"),
+            .init(name: "access_token", value: Config.mapboxAccessToken)
+        ]
+        return url.url!
+    }
+
+    func confirmedCandidate(_ preview: BuildingAddressCandidate, for target: FarmLiveAddressTarget) async throws -> BuildingAddressCandidate {
+        // Only an explicit Save for a new address requests a storable result.
+        let (data, response) = try await session.data(from: reverseURL(for: target, permanent: true))
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let result = try FarmLiveAddressGeometry.candidate(data: data, target: target),
+              UnlinkedHomeAddressResolver.addressesMatch(
+                reverseHouseNumber: preview.houseNumber, reverseStreetName: preview.resolvedStreetName,
+                reversePostalCode: preview.postalCode, reverseFormatted: preview.displayAddress,
+                candidateHouseNumber: result.houseNumber, candidateStreetName: result.resolvedStreetName,
+                candidatePostalCode: result.postalCode, candidateFormatted: result.displayAddress) else {
+            throw BuildingUnitLabels.ValidationError("Mapbox couldn't confirm this address for saving. Try again or enter the address manually.")
+        }
+        return result
     }
 
     private func pump() {
@@ -505,20 +521,11 @@ final class FarmLiveAddressSuggestions: ObservableObject {
             running[id] = Task { [weak self] in
                 guard let self else { return }
                 do {
-                    var url = URLComponents(string: "https://api.mapbox.com/search/geocode/v6/reverse")!
-                    let lookupPoint = target.lookupCoordinate ?? target.coordinate
-                    url.queryItems = [
-                        .init(name: "longitude", value: String(lookupPoint.longitude)),
-                        .init(name: "latitude", value: String(lookupPoint.latitude)),
-                        .init(name: "types", value: "address"), .init(name: "limit", value: "1"),
-                        .init(name: "permanent", value: "false"),
-                        .init(name: "access_token", value: Config.mapboxAccessToken)
-                    ]
                     requestCount += 1
                     let requestTrace = PerfTrace.begin("farm_live", "temporary_lookup")
                     let (data, response): (Data, URLResponse)
                     do {
-                        (data, response) = try await session.data(from: url.url!)
+                        (data, response) = try await session.data(from: reverseURL(for: target, permanent: false))
                         requestTrace.end(status: "response")
                     } catch {
                         requestTrace.end(status: "failed")
@@ -547,13 +554,12 @@ final class FarmLiveAddressSuggestions: ObservableObject {
         }
     }
 
-    /// Merge a burst of responses into one source update and one SwiftUI notification.
+    /// Merge a burst of responses into one status update.
     private func scheduleRender() {
         guard !closed, renderTask == nil else { return }
         renderTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
             guard let self else { return }
-            // Network work continues during panning; geometry publication waits for idle.
             while let map = self.map,
                   map.gestures.panGestureRecognizer.state == .began || map.gestures.panGestureRecognizer.state == .changed {
                 do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
@@ -678,7 +684,7 @@ extension FarmLiveAddressGeometry {
         let normalParcels = parcelLinks(normalAddresses), repairParcels = parcelLinks(repairAddresses)
         let normalBuildings = buildingLinks(normalAddresses), repairBuildings = buildingLinks(repairAddresses)
         let pendingStops = addresses.filter(FarmLiveMatchIndex.isPendingGeometryStop)
-        let pendingParcels = parcelLinks(pendingStops), pendingBuildings = buildingLinks(pendingStops)
+        let pendingParcels = parcelLinks(pendingStops)
         func linked(_ building: BuildingFeature, repairing: Bool = false) -> Bool {
             let p = building.properties
             let owners = p.addressIds + [p.addressId].compactMap { $0 }
@@ -736,7 +742,7 @@ extension FarmLiveAddressGeometry {
                   let id = p.canonicalBuildingIdentifier else { continue }
             output.append(.init(id: "building:\(id.lowercased())", parcelId: nil, buildingId: id,
                                 geometry: building.geometry, coordinate: point,
-                                showsTemporaryPin: !p.buildingIdentifierCandidates.contains { pendingBuildings.contains($0.lowercased()) }))
+                                showsTemporaryPin: false))
         }
         var seenIDs = Set<String>()
         var seenCenters = Set<String>()
@@ -1102,6 +1108,7 @@ struct FarmLiveMatchIndex {
         PerfTrace.event("farm_live", "match_pairs", fields: ["accepted": candidates.count, "visible": visibleEntries.count, "matches": pairs.count])
         var placements: [Placement] = []
         let wantedBuildings = Set(pairs.compactMap { targetByID[$0.0]?.buildingId?.lowercased() })
+        let roofOwnerIDs = Set(buildingOwners.values.flatMap { $0 })
         var footprints: [String: FarmLiveAddressGeometry.PreparedShape] = [:]
         if !wantedBuildings.isEmpty {
             for building in buildings {
@@ -1122,6 +1129,8 @@ struct FarmLiveMatchIndex {
                 PerfTrace.event("farm_live", "match_rejected_civic_validation")
                 continue
             }
+            if suggestion.source == "mapbox_temporary", target.parcelId == nil,
+               (!lookupAddressIDs.contains(addressID.uuidString.lowercased()) || roofOwnerIDs.contains(addressID)) { continue }
             if let fixed = fixedParcels[addressID] {
                 guard let parcel = target.parcelId, (parcelAliases[parcel.lowercased()] ?? parcel.lowercased()) == fixed,
                       target.buildingId != nil else { continue }
@@ -1147,6 +1156,14 @@ struct FarmLiveMatchIndex {
                 ?? (target.buildingId.flatMap { buildingOwners[$0.lowercased()] } ?? [])
             placements.append(Placement(addressID: addressID, target: target, coordinate: point,
                 supersededAddressIDs: occupants.intersection(unusedPendingIDs)))
+        }
+        let placementsByRoof = Dictionary(grouping: placements.filter { $0.target.buildingId != nil }) {
+            $0.target.buildingId?.lowercased()
+        }
+        placements.removeAll { placement in
+            guard let roof = placement.target.buildingId?.lowercased(),
+                  let siblings = placementsByRoof[roof], siblings.count > 1 else { return false }
+            return siblings.contains { $0.target.parcelId == nil }
         }
         // Resolve relocation chains as one journal transaction. If an occupant has no
         // verified destination, remove the dependent move; repeat to a fixed point.

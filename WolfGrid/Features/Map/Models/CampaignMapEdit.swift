@@ -52,6 +52,13 @@ struct CampaignMapEditState: Codable, Equatable {
     var revision = 0
     var features: [String: CampaignMapEditValue] = [:]
     var conflict: Bool?
+    /// Address/building corrections do not invalidate exact parcel geometry.
+    /// Keep the archive lookup available while a tiled map has only sparse overlays.
+    var hasParcelGeometryChanges: Bool {
+        features.contains { key, value in
+            key.hasPrefix("parcel:") && (value.geometry != nil || value.hidden == true)
+        }
+    }
     func applying(_ changes: [CampaignMapEditChange]) -> Self {
         var result = self
         for change in changes { result.features[change.item.id] = change.value }
@@ -77,7 +84,13 @@ struct CampaignMapEditArchive: Codable {
     var server = CampaignMapEditState()
     var pending: [CampaignMapEditCommand] = []
     var history: [CampaignMapEditCommand] = []
-    var effective: CampaignMapEditState { pending.reduce(server) { $0.applying($1.request.changes) } }
+    var effective: CampaignMapEditState {
+        var state = server
+        for command in pending {
+            for change in command.request.changes { state.features[change.item.id] = change.value }
+        }
+        return state
+    }
 }
 
 struct CampaignMapEditSnapshot {
@@ -191,6 +204,9 @@ enum CampaignMapEdits {
     /// Validate the whole proposed batch so moves/swaps release old ownership atomically.
     static func validateParcelAssignments(_ changes: [CampaignMapEditChange], state: CampaignMapEditState,
                                           addresses: [AddressFeature], parcels: [ParcelFeature]) throws {
+        guard changes.contains(where: {
+            $0.kind == .address && $0.value?.hidden != true && $0.value?.parcelLinkSet == true && $0.value?.parcelId != nil
+        }) else { return }
         let final = state.applying(changes)
         var canonical: [String: String] = [:]
         for parcel in parcels {
@@ -255,9 +271,9 @@ enum CampaignMapEdits {
             if value?.geometry != nil {
                 changes["label_anchor_lon"] = NSNull(); changes["label_anchor_lat"] = NSNull()
                 changes["pin_placement"] = "address"
+                changes["label_visibility_mode"] = "all_modes"
                 if (value?.buildingLinkSet == true && value?.buildingId != nil) ||
                     (value?.parcelLinkSet == true && value?.parcelId != nil) {
-                    changes["label_visibility_mode"] = "all_modes"
                     if ManualPinPropertyMatcher.isUnlinkedFieldRecord(feature) {
                         // A verified field pin now represents this property's
                         // regular address. Keep its ID/history, replace its glyph.

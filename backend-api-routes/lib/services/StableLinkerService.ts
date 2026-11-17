@@ -828,6 +828,10 @@ export class StableLinkerService {
       );
     }
 
+    if (parcels.length > 0) {
+      return this.createMatchResult(address, null, 'orphan', 0, 0, 0);
+    }
+
     // TIER 5: Proximity within the nearby match radius; prefer closest footprint distance, then area.
     // Proximity alone should not assign multiple detached addresses to the same
     // footprint; true multi-unit matches should be proven by containment, surface,
@@ -1295,10 +1299,6 @@ export class StableLinkerService {
         : buildingCentroids.filter(({ building, centroid }) =>
           this.buildingTouchesParcel(building, centroid, bbox, parcel.geometry.coordinates)
       );
-
-      if (buildingCandidates.length === 0) {
-        continue;
-      }
 
       prepared.push({
         ...parcel,

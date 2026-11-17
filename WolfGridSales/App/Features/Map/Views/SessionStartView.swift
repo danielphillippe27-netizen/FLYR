@@ -152,7 +152,8 @@ struct SessionStartView: View {
             quickActionButton(
                 title: "Quick Start",
                 systemImage: "bolt.fill",
-                fill: Color(red: 0.88, green: 0.66, blue: 0.08)
+                fill: Color(red: 0.88, green: 0.66, blue: 0.08),
+                showsIconCircle: true
             ) {
                 HapticManager.light()
                 if entitlementsService.canUsePro {
@@ -189,6 +190,7 @@ struct SessionStartView: View {
         title: String,
         systemImage: String,
         fill: Color,
+        showsIconCircle: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -197,11 +199,13 @@ struct SessionStartView: View {
                     .font(.system(size: 20, weight: .semibold))
                     .frame(width: 40, height: 40)
                     .background {
-                        Circle()
-                            .fill(.white.opacity(0.10))
-                            .overlay {
-                                Circle().strokeBorder(.white.opacity(0.16), lineWidth: 1)
-                            }
+                        if showsIconCircle {
+                            Circle()
+                                .fill(.white.opacity(0.10))
+                                .overlay {
+                                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 1)
+                                }
+                        }
                     }
                     .accessibilityHidden(true)
 

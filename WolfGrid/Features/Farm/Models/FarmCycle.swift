@@ -35,7 +35,7 @@ struct FarmCycle: Identifiable, Codable, Equatable {
         self.id = "\(farmId.uuidString.lowercased())-cycle-\(cycleNumber)"
         self.farmId = farmId
         self.cycleNumber = cycleNumber
-        self.cycleName = "Cycle \(cycleNumber)"
+        self.cycleName = "Round \(cycleNumber)"
         self.startDate = startDate
         self.endDate = endDate
         self.touchCount = touchCount

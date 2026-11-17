@@ -4,19 +4,19 @@ enum PerfTrace {
     struct Span: @unchecked Sendable {
         private let flow: String
         private let phase: String
-        private let startedAt: Date
+        private let startedAt: TimeInterval
         private let fields: [String: Any]
 
         fileprivate init(flow: String, phase: String, fields: [String: Any]) {
             self.flow = flow
             self.phase = phase
-            self.startedAt = Date()
+            self.startedAt = ProcessInfo.processInfo.systemUptime
             self.fields = fields
         }
 
         func end(status: String = "ok", fields endFields: [String: Any] = [:]) {
-            #if DEBUG
-            let durationMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            #if DEBUG || FARM_OPENING_PROBE
+            let durationMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
             var mergedFields = fields
             for (key, value) in endFields {
                 mergedFields[key] = value
@@ -27,19 +27,19 @@ enum PerfTrace {
     }
 
     static func begin(_ flow: String, _ phase: String, fields: [String: Any] = [:]) -> Span {
-        #if DEBUG
+        #if DEBUG || FARM_OPENING_PROBE
         log(flow: flow, phase: "\(phase).begin", durationMs: nil, status: "begin", fields: fields)
         #endif
         return Span(flow: flow, phase: phase, fields: fields)
     }
 
     static func event(_ flow: String, _ phase: String, fields: [String: Any] = [:]) {
-        #if DEBUG
+        #if DEBUG || FARM_OPENING_PROBE
         log(flow: flow, phase: phase, durationMs: nil, status: "event", fields: fields)
         #endif
     }
 
-    #if DEBUG
+    #if DEBUG || FARM_OPENING_PROBE
     private static let timingLogQueue = DispatchQueue(label: "wolfgrid.field-timings")
     private static func log(
         flow: String,
@@ -60,9 +60,9 @@ enum PerfTrace {
             .sorted { $0.key < $1.key }
             .map { "\(sanitize($0.key))=\(sanitize(String(describing: $0.value)))" })
         print("⏱️ [PERF] \(parts.joined(separator: " "))")
-        if ["farm_live", "farm_list", "address_picker", "home_tap", "home_tap_card", "campaign_create", "map_open_user"].contains(flow) {
+        if ["session_start", "session_interaction", "campaign_open", "farm_open", "farm_live", "farm_list", "address_picker", "home_tap", "home_tap_card", "campaign_create", "map_open_user"].contains(flow) {
             // Persist timings, never addresses, provider payloads, coordinates or credentials.
-            let diagnosticKeys: Set<String> = ["count", "targets", "accepted", "pending", "shortlist", "visible", "matches", "zoom", "identityGroups", "ambiguousTargets", "ambiguousAddresses", "postalRejected", "geometryRejected", "max_ms", "elapsedMs", "poll", "polls", "addresses", "buildings", "parcels", "roads", "points", "timeoutSeconds", "pollIntervalSeconds", "http"]
+            let diagnosticKeys: Set<String> = ["durationMs", "count", "targets", "accepted", "pending", "shortlist", "visible", "matches", "zoom", "identityGroups", "ambiguousTargets", "ambiguousAddresses", "postalRejected", "geometryRejected", "max_ms", "frames", "slowFrames", "elapsedMs", "poll", "polls", "addresses", "buildings", "parcels", "roads", "points", "timeoutSeconds", "pollIntervalSeconds", "http"]
             let diagnostics = fields.keys.sorted().compactMap { key -> String? in
                 guard diagnosticKeys.contains(key), let number = fields[key] as? NSNumber else { return nil }
                 return "\(key)=\(number)"
@@ -95,16 +95,52 @@ enum PerfTrace {
 /// usable frame, independent of the cache and backend phase timings.
 @MainActor
 enum MapOpenTrace {
-    private static var start: (campaign: String, time: Date)?
+    private static var start: (campaign: String, time: TimeInterval)?
     static func begin(campaign: String) {
-        start = (campaign.lowercased(), Date())
+        start = (campaign.lowercased(), ProcessInfo.processInfo.systemUptime)
         PerfTrace.event("map_open_user", "tap", fields: ["campaign": campaign])
+    }
+    static func elapsedMilliseconds(campaign: String) -> Int? {
+        guard let start, start.campaign == campaign.lowercased() else { return nil }
+        return Int((ProcessInfo.processInfo.systemUptime - start.time) * 1000)
     }
     static func event(_ phase: String, campaign: String, fields: [String: Any] = [:]) {
         guard let start, start.campaign == campaign.lowercased() else { return }
         var values = fields
         values["campaign"] = campaign
-        values["elapsedMs"] = Int(Date().timeIntervalSince(start.time) * 1000)
+        values["elapsedMs"] = Int((ProcessInfo.processInfo.systemUptime - start.time) * 1000)
         PerfTrace.event("map_open_user", phase, fields: values)
+    }
+}
+
+/// Diagnostic render cadence during interaction, not a claim about GPU frame time.
+/// Sample only active camera movement; an idle map intentionally stops rendering.
+struct SessionMapFrameProbe {
+    struct Sample {
+        let frames: Int
+        let slowFrames: Int
+        let maximumGapMilliseconds: Double
+    }
+    private var lastFrame: TimeInterval?
+    private var frames = 0
+    private var slowFrames = 0
+    private var maximumGap: TimeInterval = 0
+
+    mutating func recordFrame(at time: TimeInterval, interacting: Bool) {
+        guard interacting else { lastFrame = nil; return }
+        if let lastFrame {
+            let gap = max(0, time - lastFrame)
+            frames += 1
+            if gap > 0.05 { slowFrames += 1 }
+            maximumGap = max(maximumGap, gap)
+        }
+        lastFrame = time
+    }
+
+    mutating func finish() -> Sample? {
+        let sample = frames > 0 ? Sample(frames: frames, slowFrames: slowFrames,
+                                         maximumGapMilliseconds: maximumGap * 1000) : nil
+        self = SessionMapFrameProbe()
+        return sample
     }
 }

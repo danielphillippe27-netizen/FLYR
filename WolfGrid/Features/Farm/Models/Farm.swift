@@ -26,6 +26,7 @@ struct Farm: Identifiable, Codable, Equatable, Hashable {
     let homeLimit: Int?
     var addressCount: Int?
     let lastGeneratedAt: Date?
+    var activeCycleNumber: Int? = nil
     
     enum CodingKeys: String, CodingKey {
         case id
@@ -51,6 +52,7 @@ struct Farm: Identifiable, Codable, Equatable, Hashable {
         case homeLimit = "home_limit"
         case addressCount = "address_count"
         case lastGeneratedAt = "last_generated_at"
+        case activeCycleNumber = "active_cycle_number"
     }
     
     /// Convert polygon GeoJSON string to CLLocationCoordinate2D array
@@ -148,6 +150,7 @@ struct FarmDBRow: Codable {
     let homeLimit: Int?
     let addressCount: Int?
     let lastGeneratedAt: Date?
+    var activeCycleNumber: Int? = nil
     
     enum CodingKeys: String, CodingKey {
         case id
@@ -173,6 +176,7 @@ struct FarmDBRow: Codable {
         case homeLimit = "home_limit"
         case addressCount = "address_count"
         case lastGeneratedAt = "last_generated_at"
+        case activeCycleNumber = "active_cycle_number"
     }
 
     init(from decoder: Decoder) throws {
@@ -200,6 +204,7 @@ struct FarmDBRow: Codable {
         homeLimit = try container.decodeIfPresent(Int.self, forKey: .homeLimit)
         addressCount = try container.decodeIfPresent(Int.self, forKey: .addressCount)
         lastGeneratedAt = try Self.decodeOptionalDate(for: .lastGeneratedAt, in: container)
+        activeCycleNumber = try container.decodeIfPresent(Int.self, forKey: .activeCycleNumber)
     }
 
     private static func decodeDate(
@@ -266,7 +271,8 @@ struct FarmDBRow: Codable {
             annualBudgetCents: annualBudgetCents,
             homeLimit: homeLimit,
             addressCount: addressCount,
-            lastGeneratedAt: lastGeneratedAt
+            lastGeneratedAt: lastGeneratedAt,
+            activeCycleNumber: activeCycleNumber
         )
     }
 }

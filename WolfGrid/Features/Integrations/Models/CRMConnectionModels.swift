@@ -133,7 +133,7 @@ struct FUBPushLeadResponse: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         success = try c.decode(Bool.self, forKey: .success)
         message = try c.decodeIfPresent(String.self, forKey: .message)
-        fubEventId = Self.decodeStringOrInt(c, forKey: .fubEventId)
+        fubEventId = c.decodeStringOrInt(forKey: .fubEventId)
         fubPersonId = Self.decodeIntFlexible(c, forKey: .fubPersonId)
         fubNoteId = Self.decodeIntFlexible(c, forKey: .fubNoteId)
         fubTaskId = Self.decodeIntFlexible(c, forKey: .fubTaskId)
@@ -143,12 +143,6 @@ struct FUBPushLeadResponse: Decodable {
         appointmentCreated = try c.decodeIfPresent(Bool.self, forKey: .appointmentCreated)
         followUpErrors = try c.decodeIfPresent([String].self, forKey: .followUpErrors)
         error = try c.decodeIfPresent(String.self, forKey: .error)
-    }
-
-    private static func decodeStringOrInt(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> String? {
-        if let s = try? c.decode(String.self, forKey: key) { return s }
-        if let i = try? c.decode(Int.self, forKey: key) { return String(i) }
-        return nil
     }
 
     private static func decodeIntFlexible(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Int? {
@@ -278,7 +272,7 @@ struct BoldTrailPushLeadResponse: Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        success = Self.decodeBoolFlexible(c, forKey: .success) ?? false
+        success = c.decodeFlexibleBool(forKey: .success) ?? false
         message = Self.decodeStringFlexible(c, forKeys: [.message, .detail, .details])
         remoteContactId = Self.decodeStringFlexible(
             c,
@@ -286,25 +280,6 @@ struct BoldTrailPushLeadResponse: Decodable {
         )
         action = Self.decodeStringFlexible(c, forKeys: [.action])
         error = Self.decodeStringFlexible(c, forKeys: [.error, .detail, .details])
-    }
-
-    private static func decodeBoolFlexible(
-        _ c: KeyedDecodingContainer<CodingKeys>,
-        forKey key: CodingKeys
-    ) -> Bool? {
-        if let value = try? c.decode(Bool.self, forKey: key) { return value }
-        if let value = try? c.decode(Int.self, forKey: key) { return value != 0 }
-        if let value = try? c.decode(String.self, forKey: key) {
-            switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "true", "1", "yes":
-                return true
-            case "false", "0", "no":
-                return false
-            default:
-                return nil
-            }
-        }
-        return nil
     }
 
     private static func decodeStringFlexible(
@@ -451,7 +426,7 @@ struct MondayBoardSummary: Identifiable, Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try Self.decodeFlexibleString(container, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
-        workspaceId = try Self.decodeFlexibleStringIfPresent(container, forKey: .workspaceId)
+        workspaceId = container.decodeStringOrInt(forKey: .workspaceId)
         workspaceName = try container.decodeIfPresent(String.self, forKey: .workspaceName)
         state = try container.decodeIfPresent(String.self, forKey: .state)
         columns = try container.decodeIfPresent([MondayBoardColumn].self, forKey: .columns) ?? []
@@ -461,11 +436,8 @@ struct MondayBoardSummary: Identifiable, Codable, Equatable {
         _ container: KeyedDecodingContainer<CodingKeys>,
         forKey key: CodingKeys
     ) throws -> String {
-        if let value = try? container.decode(String.self, forKey: key) {
+        if let value = container.decodeStringOrInt(forKey: key) {
             return value
-        }
-        if let value = try? container.decode(Int.self, forKey: key) {
-            return String(value)
         }
         throw DecodingError.typeMismatch(
             String.self,
@@ -474,19 +446,6 @@ struct MondayBoardSummary: Identifiable, Codable, Equatable {
                 debugDescription: "Expected string or int value."
             )
         )
-    }
-
-    private static func decodeFlexibleStringIfPresent(
-        _ container: KeyedDecodingContainer<CodingKeys>,
-        forKey key: CodingKeys
-    ) throws -> String? {
-        if let value = try? container.decode(String.self, forKey: key) {
-            return value
-        }
-        if let value = try? container.decode(Int.self, forKey: key) {
-            return String(value)
-        }
-        return nil
     }
 }
 
@@ -514,25 +473,12 @@ struct MondayBoardsResponse: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         boards = try container.decodeIfPresent([MondayBoardSummary].self, forKey: .boards) ?? []
-        selectedBoardId = normalizedMondayBoardId(Self.decodeFlexibleStringIfPresent(container, forKey: .selectedBoardId))
+        selectedBoardId = normalizedMondayBoardId(container.decodeStringOrInt(forKey: .selectedBoardId))
         selectedBoardName = selectedBoardId == nil
             ? nil
             : normalizedDisplayString(try container.decodeIfPresent(String.self, forKey: .selectedBoardName))
-        accountId = Self.decodeFlexibleStringIfPresent(container, forKey: .accountId)
+        accountId = container.decodeStringOrInt(forKey: .accountId)
         accountName = normalizedDisplayString(try container.decodeIfPresent(String.self, forKey: .accountName))
-    }
-
-    private static func decodeFlexibleStringIfPresent(
-        _ container: KeyedDecodingContainer<CodingKeys>,
-        forKey key: CodingKeys
-    ) -> String? {
-        if let value = try? container.decode(String.self, forKey: key) {
-            return value
-        }
-        if let value = try? container.decode(Int.self, forKey: key) {
-            return String(value)
-        }
-        return nil
     }
 }
 
@@ -550,23 +496,10 @@ struct MondayBoardSelectionResponse: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         success = try container.decode(Bool.self, forKey: .success)
-        selectedBoardId = normalizedMondayBoardId(Self.decodeFlexibleStringIfPresent(container, forKey: .selectedBoardId))
+        selectedBoardId = normalizedMondayBoardId(container.decodeStringOrInt(forKey: .selectedBoardId))
         selectedBoardName = selectedBoardId == nil
             ? nil
             : normalizedDisplayString(try container.decodeIfPresent(String.self, forKey: .selectedBoardName))
-    }
-
-    private static func decodeFlexibleStringIfPresent(
-        _ container: KeyedDecodingContainer<CodingKeys>,
-        forKey key: CodingKeys
-    ) -> String? {
-        if let value = try? container.decode(String.self, forKey: key) {
-            return value
-        }
-        if let value = try? container.decode(Int.self, forKey: key) {
-            return String(value)
-        }
-        return nil
     }
 }
 
@@ -593,15 +526,15 @@ struct MondayStatusResponse: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        connected = Self.decodeFlexibleBoolIfPresent(container, forKey: .connected)
-        isConnected = Self.decodeFlexibleBoolIfPresent(container, forKey: .isConnected)
-        selectedBoardId = normalizedMondayBoardId(Self.decodeFlexibleStringIfPresent(container, forKey: .selectedBoardId))
+        connected = container.decodeFlexibleBool(forKey: .connected)
+        isConnected = container.decodeFlexibleBool(forKey: .isConnected)
+        selectedBoardId = normalizedMondayBoardId(container.decodeStringOrInt(forKey: .selectedBoardId))
         selectedBoardName = selectedBoardId == nil
             ? nil
             : normalizedDisplayString(try container.decodeIfPresent(String.self, forKey: .selectedBoardName))
-        accountId = Self.decodeFlexibleStringIfPresent(container, forKey: .accountId)
+        accountId = container.decodeStringOrInt(forKey: .accountId)
         accountName = normalizedDisplayString(try container.decodeIfPresent(String.self, forKey: .accountName))
-        workspaceId = Self.decodeFlexibleStringIfPresent(container, forKey: .workspaceId)
+        workspaceId = container.decodeStringOrInt(forKey: .workspaceId)
         workspaceName = normalizedDisplayString(try container.decodeIfPresent(String.self, forKey: .workspaceName))
     }
 
@@ -612,46 +545,32 @@ struct MondayStatusResponse: Decodable {
     var resolvedIsConnected: Bool? {
         connected ?? isConnected
     }
-
-    private static func decodeFlexibleStringIfPresent(
-        _ container: KeyedDecodingContainer<CodingKeys>,
-        forKey key: CodingKeys
-    ) -> String? {
-        if let value = try? container.decode(String.self, forKey: key) {
-            return value
-        }
-        if let value = try? container.decode(Int.self, forKey: key) {
-            return String(value)
-        }
-        return nil
-    }
-
-    private static func decodeFlexibleBoolIfPresent(
-        _ container: KeyedDecodingContainer<CodingKeys>,
-        forKey key: CodingKeys
-    ) -> Bool? {
-        if let value = try? container.decode(Bool.self, forKey: key) {
-            return value
-        }
-        if let value = try? container.decode(Int.self, forKey: key) {
-            return value != 0
-        }
-        if let value = try? container.decode(String.self, forKey: key) {
-            switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "true", "1", "yes":
-                return true
-            case "false", "0", "no":
-                return false
-            default:
-                return nil
-            }
-        }
-        return nil
-    }
 }
 
 extension MondayBoardsResponse {
     var validBoards: [MondayBoardSummary] {
         boards.filter { normalizedMondayBoardId($0.id) != nil }
+    }
+}
+
+// Shared wire-format coercions. Provider-specific validation stays in each response.
+private extension KeyedDecodingContainer {
+    func decodeStringOrInt(forKey key: Key) -> String? {
+        if let value = try? decode(String.self, forKey: key) { return value }
+        if let value = try? decode(Int.self, forKey: key) { return String(value) }
+        return nil
+    }
+
+    func decodeFlexibleBool(forKey key: Key) -> Bool? {
+        if let value = try? decode(Bool.self, forKey: key) { return value }
+        if let value = try? decode(Int.self, forKey: key) { return value != 0 }
+        if let value = try? decode(String.self, forKey: key) {
+            switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        }
+        return nil
     }
 }

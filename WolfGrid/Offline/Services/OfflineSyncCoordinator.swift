@@ -211,6 +211,7 @@ final class OfflineSyncCoordinator: ObservableObject {
                             )
                             if mutationError.code == "REVISION_CONFLICT",
                                entry.operation == OutboxOperation.upsertAddressStatus.rawValue,
+                               entry.decodedPayload(AddressStatusOutboxPayload.self)?.farmExecutionContext == nil,
                                let conflict = (await outboxRepository.fetchConflicts()).first(where: { $0.id == entry.id }) {
                                 _ = await acceptLatestServerStatus(for: conflict)
                             }
@@ -289,26 +290,25 @@ final class OfflineSyncCoordinator: ObservableObject {
                 occurredAt: occurredAt,
                 clientMutationId: entry.clientMutationId ?? entry.id,
                 baseRevisions: payload.baseRevisions,
-                overrideReason: payload.overrideReason
+                overrideReason: payload.overrideReason,
+                farmExecutionContext: payload.farmExecutionContext?.makeContext(),
+                undoingMutationId: payload.undoingMutationId
             )
 
             if returnedRows.isEmpty {
-                await campaignRepository.markStatusRowsSynced(campaignId: campaignId, addressIds: addressIds)
+                try await campaignRepository.markStatusRowsSynced(campaignId: campaignId, addressIds: addressIds, acknowledgingThrough: occurredAt ?? .distantPast)
             } else {
-                await campaignRepository.upsertStatuses(rows: returnedRows, preserveDirty: false)
+                guard await campaignRepository.upsertStatuses(rows: returnedRows, preserveDirty: false, acknowledgingThrough: occurredAt ?? .distantPast) else {
+                    throw NSError(domain: "OfflineStatus", code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "Could not store the status acknowledgement. Sync will retry."])
+                }
             }
             if let context = payload.farmExecutionContext?.makeContext() {
                 for addressId in addressIds {
-                    try await VisitsAPI.shared.performRemoteRecordFarmAddressOutcome(
+                    try await FarmOfflineRepository.shared.markAddressOutcomeSynced(
                         context: context,
                         addressId: addressId,
-                        status: status,
-                        notes: payload.notes,
-                        occurredAt: payload.occurredAt
-                    )
-                    await FarmOfflineRepository.shared.markAddressOutcomeSynced(
-                        context: context,
-                        addressId: addressId
+                        acknowledgingThrough: occurredAt ?? .distantPast
                     )
                 }
             }
@@ -458,7 +458,7 @@ final class OfflineSyncCoordinator: ObservableObject {
                 notes: payload.notes,
                 occurredAt: payload.occurredAt
             )
-            await FarmOfflineRepository.shared.markAddressOutcomeSynced(context: context, addressId: addressId)
+            try await FarmOfflineRepository.shared.markAddressOutcomeSynced(context: context, addressId: addressId, acknowledgingThrough: OfflineDateCodec.date(from: payload.occurredAt) ?? .distantPast)
             await CampaignDownloadService.shared.recordSuccessfulSync(campaignId: context.campaignId.uuidString)
 
         case .createFarmLead:

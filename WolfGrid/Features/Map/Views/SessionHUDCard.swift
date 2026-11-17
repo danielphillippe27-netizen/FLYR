@@ -60,12 +60,7 @@ struct SessionHUDCard: View {
                 }
             }
 
-            if let error = sessionManager.locationError {
-                Text(error)
-                    .font(.flyrCaption)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 4)
-            }
+            LocationQualityBanner(sessionManager: sessionManager)
         }
         .padding()
         .background(.ultraThinMaterial)

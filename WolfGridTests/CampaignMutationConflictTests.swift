@@ -175,6 +175,20 @@ final class CampaignMutationConflictTests: XCTestCase {
         XCTAssertFalse(pinMove.acceptsLatestServerStatusAutomatically)
     }
 
+    func testFarmRevisionConflictRequiresReview() throws {
+        let context = FarmExecutionContext(farmId: UUID(), farmName: "Farm", touchId: UUID(),
+            touchTitle: "Round", touchDate: Date(), touchType: .doorKnock, campaignId: UUID(uuidString: campaignId)!,
+            cycleNumber: 2, cycleName: nil)
+        let payload = AddressStatusOutboxPayload(campaignId: campaignId, addressIds: [addressId],
+            buildingId: nil, status: "talked", notes: nil, sessionId: nil, sessionTargetId: nil,
+            sessionEventType: nil, latitude: nil, longitude: nil, occurredAt: "2026-11-07T12:00:00Z",
+            farmExecutionContext: OfflineFarmExecutionPayload(context: context), baseRevisions: [addressId: 0], overrideReason: nil)
+        let entry = try makeEntry(operation: .upsertAddressStatus,
+            payloadJSON: try XCTUnwrap(OfflineJSONCodec.encode(payload)), canonicalRevision: 1)
+        let conflict = try XCTUnwrap(CampaignMutationConflictResolver.conflict(from: entry))
+        XCTAssertFalse(conflict.acceptsLatestServerStatusAutomatically)
+    }
+
     func testMalformedCanonicalStateCannotSilentlyReapply() throws {
         let payload = MoveAddressOutboxPayload(
             campaignId: campaignId,

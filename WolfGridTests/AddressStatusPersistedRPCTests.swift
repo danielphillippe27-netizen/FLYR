@@ -13,6 +13,10 @@ final class AddressStatusPersistedRPCTests: XCTestCase {
         XCTAssertEqual(SessionEventType.recordedVisitEventType(for: .noAnswer), .conversation)
         XCTAssertEqual(SessionEventType.recordedVisitEventType(for: .talked), .conversation)
         XCTAssertEqual(SessionEventType.recordedVisitEventType(for: .appointment), .conversation)
+        XCTAssertNil(SessionEventType.recordedVisitEventType(for: .doNotKnock))
+        XCTAssertFalse(AddressStatus.doNotKnock.countsAsSessionDoor)
+        XCTAssertTrue(AddressStatus.noAnswer.countsAsSessionDoor)
+        XCTAssertTrue(AddressStatus.talked.countsAsSessionDoor)
         XCTAssertNil(SessionEventType.recordedVisitEventType(for: .none))
         XCTAssertNil(SessionEventType.recordedVisitEventType(for: .untouched))
     }

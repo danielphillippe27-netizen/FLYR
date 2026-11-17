@@ -1133,6 +1133,23 @@ final class CampaignRepository {
         }) ?? addresses
     }
 
+    /// The downloaded field index can lag a unit that was just saved or synced.
+    func cachedBuildingUnitFeatures(campaignId: String, buildingIds: [String]) async -> [AddressFeature] {
+        let identifiers = Set(buildingIds.map { $0.lowercased() }).filter { !$0.isEmpty }
+        guard !identifiers.isEmpty else { return [] }
+        let campaignKeys = Set([campaignId, campaignId.lowercased(), campaignId.uppercased()])
+        return (try? await dbQueue.read { db in
+            try CachedAddressRecord
+                .filter(campaignKeys.contains(Column("campaign_id")))
+                .filter(identifiers.contains(Column("building_id").collating(.nocase)))
+                .fetchAll(db)
+                .compactMap { record in
+                    guard BuildingUnitLabels.unit(in: record.address ?? "") != nil else { return nil }
+                    return OfflineJSONCodec.decode(AddressFeature.self, from: record.payloadJSON)
+                }
+        }) ?? []
+    }
+
     /// A stale rendered footprint must reuse an already saved location after
     /// navigating away and back, rather than manufacture a second address UUID.
     func cachedBuildingLocation(campaignId: String, buildingId: String) async throws -> CachedBuildingLocation? {
@@ -2073,19 +2090,11 @@ final class CampaignRepository {
         }) ?? []
     }
 
-    func deleteAddressLocally(
-        campaignId: String,
-        addressId: String
-    ) async {
-        let normalizedAddressId = addressId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalizedAddressId.isEmpty else { return }
-
-        try? await dbQueue.write { db in
-            try Self.deleteAddressRows(
-                db,
-                campaignId: campaignId,
-                normalizedAddressId: normalizedAddressId
-            )
+    func deleteAddressAndEnqueue(campaignId: String, addressId: UUID, entry: OutboxEntry) async throws {
+        let normalizedAddressId = addressId.uuidString.lowercased()
+        try await dbQueue.write { db in
+            try entry.insert(db)
+            try Self.deleteAddressRows(db, campaignId: campaignId, normalizedAddressId: normalizedAddressId)
         }
     }
 
@@ -2200,16 +2209,22 @@ final class CampaignRepository {
     }
 
     @discardableResult
-    func upsertStatuses(rows: [AddressStatusRow], preserveDirty: Bool = true) async -> Bool {
+    func upsertStatuses(rows: [AddressStatusRow], preserveDirty: Bool = true, acknowledgingThrough: Date? = nil) async -> Bool {
         let now = Date()
         do {
             try await dbQueue.write { db in
                 for row in rows {
                     let recordId = cacheScopedId(campaignId: row.campaignId.uuidString, entityId: row.addressId.uuidString)
-                    if preserveDirty,
-                       let existing = try CachedAddressStatusRecord.fetchOne(db, key: recordId),
-                       existing.dirty != 0 {
-                        continue
+                    if let existing = try CachedAddressStatusRecord.fetchOne(db, key: recordId) {
+                        let current = OfflineJSONCodec.decode(AddressStatusRow.self, from: existing.payloadJSON)
+                        if preserveDirty && existing.dirty != 0 { continue }
+                        // A response acknowledges only the queued edit that produced it.
+                        // A newer local edit must remain dirty and keep its own revision.
+                        if let acknowledgingThrough, existing.dirty != 0,
+                           let currentDate = OfflineDateCodec.date(from: existing.updatedAt),
+                           currentDate > acknowledgingThrough { continue }
+                        if (preserveDirty || acknowledgingThrough != nil), let current,
+                           current.revision > row.revision { continue }
                     }
 
                     let record = CachedAddressStatusRecord(
@@ -2370,19 +2385,19 @@ final class CampaignRepository {
         }
     }
 
-    func markStatusRowsSynced(campaignId: UUID, addressIds: [UUID], at date: Date = Date()) async {
+    func markStatusRowsSynced(campaignId: UUID, addressIds: [UUID], at date: Date = Date(), acknowledgingThrough: Date) async throws {
         let updatedAt = OfflineDateCodec.string(from: date)
         let ids = addressIds.map(\.uuidString)
         guard !ids.isEmpty else { return }
 
-        try? await dbQueue.write { db in
+        try await dbQueue.write { db in
             try db.execute(
                 sql: """
                 UPDATE cached_address_statuses
                 SET dirty = 0, updated_at = ?
-                WHERE campaign_id = ? AND address_id IN (\(ids.map { _ in "?" }.joined(separator: ",")))
+                WHERE campaign_id = ? AND address_id IN (\(ids.map { _ in "?" }.joined(separator: ","))) AND updated_at <= ?
                 """,
-                arguments: StatementArguments([updatedAt, campaignId.uuidString] + ids)
+                arguments: StatementArguments([updatedAt, campaignId.uuidString] + ids + [OfflineDateCodec.string(from: acknowledgingThrough)])
             )
         }
     }
@@ -2396,12 +2411,14 @@ final class CampaignRepository {
         occurredAt: Date,
         sessionId: UUID?,
         farmExecutionContext: FarmExecutionContext?,
+        undoingMutationId: String? = nil,
         makePayload: @escaping ([String: Int]) -> AddressStatusOutboxPayload
     ) async throws -> [AddressStatusRow] {
         let timestamp = OfflineDateCodec.string(from: occurredAt)
         let campaignIdString = campaignId.uuidString
 
         let queuedAt = Date()
+        let mutationId = UUID().uuidString
         return try await dbQueue.write { db in
             var rows: [AddressStatusRow] = []
             var baseRevisions: [String: Int] = [:]
@@ -2417,11 +2434,23 @@ final class CampaignRepository {
                     .fetchOne(db)
                 let createdAt = OfflineDateCodec.date(from: existing?.updatedAt) ?? occurredAt
                 let existingRow = OfflineJSONCodec.decode(AddressStatusRow.self, from: existing?.payloadJSON)
+                if let undoingMutationId, existingRow?.lastClientMutationId != undoingMutationId {
+                    throw NSError(domain: "OfflineStatus", code: 3, userInfo: [
+                        NSLocalizedDescriptionKey: "This home has a newer outcome. Undo is no longer available."
+                    ])
+                }
+                // Match the outcome RPC: blank notes on an ordinary status change
+                // mean "keep the note". Resetting to none/untouched clears it.
+                // Preserve each home's own note for bulk status-only edits.
+                let trimmedNotes = notes?.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+                let incomingNotes = trimmedNotes.flatMap { $0.isEmpty ? nil : $0 }
+                let resetsStatus = status == .none || status == .untouched
+                let savedNotes = resetsStatus ? incomingNotes : (incomingNotes ?? existingRow?.notes ?? existing?.notes)
                 baseRevisions[addressId.uuidString.lowercased()] = CampaignStatusRevisionChain.baseRevision(from: existingRow?.revision)
                 let existingVisitCount = existingRow?.visitCount ?? 0
                 let visitCount: Int
                 switch status {
-                case .none, .untouched:
+                case .none, .untouched, .doNotKnock:
                     visitCount = existingVisitCount
                 default:
                     visitCount = max(existingVisitCount, 0) + 1
@@ -2431,8 +2460,8 @@ final class CampaignRepository {
                     addressId: addressId,
                     campaignId: campaignId,
                     status: status == .untouched ? .none : status,
-                    lastVisitedAt: (status == .none || status == .untouched) ? existing.flatMap { OfflineJSONCodec.decode(AddressStatusRow.self, from: $0.payloadJSON)?.lastVisitedAt } : occurredAt,
-                    notes: notes,
+                    lastVisitedAt: !status.countsAsSessionDoor ? existing.flatMap { OfflineJSONCodec.decode(AddressStatusRow.self, from: $0.payloadJSON)?.lastVisitedAt } : occurredAt,
+                    notes: savedNotes,
                     visitCount: visitCount,
                     lastActionBy: nil,
                     lastSessionId: sessionId,
@@ -2441,7 +2470,7 @@ final class CampaignRepository {
                         after: existingRow?.revision
                     ),
                     sourceOccurredAt: occurredAt,
-                    lastClientMutationId: nil,
+                    lastClientMutationId: mutationId,
                     createdAt: createdAt,
                     updatedAt: occurredAt
                 )
@@ -2452,23 +2481,26 @@ final class CampaignRepository {
                     buildingId: buildingId,
                     status: localRow.status.rawValue,
                     outcome: status.persistedRPCValue,
-                    notes: notes,
+                    notes: savedNotes,
                     payloadJSON: OfflineJSONCodec.encode(localRow),
                     updatedAt: timestamp,
                     dirty: 1
                 )
                 try record.save(db)
+                if let cycle = farmExecutionContext?.cycleNumber {
+                    try Self.saveRoundStatus(localRow, cycle: cycle, in: db)
+                }
                 rows.append(localRow)
             }
             let payload = makePayload(baseRevisions)
             guard let entry = OutboxRepository.makeEntry(
                 entityType: "address_status", entityId: addressIds.map(\.uuidString).joined(separator: ","),
-                operation: .upsertAddressStatus, payload: payload,
+                operation: .upsertAddressStatus, payload: payload, clientMutationId: mutationId,
                 dependencyKey: farmExecutionContext.map { "farm_touch:" + $0.touchId.uuidString.lowercased() }
                     ?? "address_status:" + campaignId.uuidString.lowercased() + ":" + addressIds.map { $0.uuidString.lowercased() }.joined(separator: ",")
             ) else { throw NSError(domain: "OfflineStatus", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not encode the status sync operation."]) }
             try entry.insert(db)
-            if let farmExecutionContext, sessionId != nil {
+            if let farmExecutionContext {
                 for addressId in addressIds {
                     try FarmOfflineRepository.persistAddressOutcome(in: db, context: farmExecutionContext,
                         addressId: addressId, status: status, notes: notes, occurredAt: occurredAt, dirty: true)
@@ -3179,6 +3211,42 @@ final class CampaignRepository {
         return (updatedBuildings, updatedAddresses)
     }
 
+    private static func saveRoundStatus(_ row: AddressStatusRow, cycle: Int, in db: Database) throws {
+        guard let payload = OfflineJSONCodec.encode(row) else { return }
+        try db.execute(sql: """
+            INSERT INTO cached_round_statuses(campaign_id,cycle_number,address_id,payload_json,updated_at)
+            VALUES (?,?,?,?,?) ON CONFLICT(campaign_id,cycle_number,address_id) DO UPDATE
+            SET payload_json=excluded.payload_json, updated_at=excluded.updated_at
+            WHERE excluded.updated_at >= cached_round_statuses.updated_at
+            """, arguments: [row.campaignId.uuidString, cycle, row.addressId.uuidString, payload, OfflineDateCodec.string(from: row.updatedAt)])
+    }
+
+    func cacheRoundStatuses(campaignId: UUID, cycle: Int, rows: [AddressStatusRow]) async throws {
+        try await dbQueue.write { db in
+            let pending = try OutboxEntry.fetchAll(db, sql: "SELECT * FROM sync_outbox WHERE synced_at IS NULL")
+                .compactMap { $0.decodedPayload(AddressStatusOutboxPayload.self) }
+                .filter { $0.campaignId.caseInsensitiveCompare(campaignId.uuidString) == .orderedSame && $0.farmExecutionContext?.cycleNumber == cycle }
+            let retained = Set(rows.map { $0.addressId.uuidString }).union(pending.flatMap(\.addressIds).compactMap(UUID.init(uuidString:)).map(\.uuidString))
+            let existing = try String.fetchAll(db, sql: "SELECT address_id FROM cached_round_statuses WHERE campaign_id=? AND cycle_number=?", arguments: [campaignId.uuidString, cycle])
+            for id in existing where !retained.contains(id) {
+                try db.execute(sql: "DELETE FROM cached_round_statuses WHERE campaign_id=? AND cycle_number=? AND address_id=?", arguments: [campaignId.uuidString, cycle, id])
+            }
+            for row in rows { try Self.saveRoundStatus(row, cycle: cycle, in: db) }
+            try db.execute(sql: "INSERT OR IGNORE INTO cached_round_status_snapshots VALUES (?,?)", arguments: [campaignId.uuidString, cycle])
+        }
+    }
+
+    func roundStatuses(campaignId: UUID, cycle: Int, requireSnapshot: Bool) async throws -> [UUID: AddressStatusRow] {
+        try await dbQueue.read { db in
+            let hasSnapshot = try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM cached_round_status_snapshots WHERE campaign_id=? AND cycle_number=?)", arguments: [campaignId.uuidString, cycle]) ?? false
+            if requireSnapshot && !hasSnapshot {
+                throw NSError(domain: "FarmRound", code: 2, userInfo: [NSLocalizedDescriptionKey: "Connect once to load this round’s saved progress."])
+            }
+            let payloads = try String.fetchAll(db, sql: "SELECT payload_json FROM cached_round_statuses WHERE campaign_id=? AND cycle_number=?", arguments: [campaignId.uuidString, cycle])
+            return Dictionary(uniqueKeysWithValues: payloads.compactMap { OfflineJSONCodec.decode(AddressStatusRow.self, from: $0) }.map { ($0.addressId, $0) })
+        }
+    }
+
     func getStatuses(campaignId: UUID, addressIds: [UUID]? = nil) async -> [UUID: AddressStatusRow] {
         if let addressIds, addressIds.isEmpty { return [:] }
         return (try? await dbQueue.read { db in
@@ -3702,63 +3770,22 @@ final class CampaignRepository {
         campaignId: String,
         normalizedAddressId: String
     ) throws {
-        let addressRecords = try CachedAddressRecord
-            .filter(Column("campaign_id") == campaignId)
-            .fetchAll(db)
-
-        let addressCacheIds = addressRecords
-            .filter { record($0, campaignId: campaignId, matchesAddressId: normalizedAddressId) }
-            .map(\.id)
-
-        if !addressCacheIds.isEmpty {
-            try CachedAddressRecord
-                .filter(addressCacheIds.contains(Column("id")))
-                .deleteAll(db)
-        }
-
-        let linkIds = try CachedBuildingAddressLinkRecord
-            .filter(Column("campaign_id") == campaignId)
-            .fetchAll(db)
-            .compactMap { record -> String? in
-                record.addressId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedAddressId
-                    ? record.id
-                    : nil
-            }
-
-        if !linkIds.isEmpty {
-            try CachedBuildingAddressLinkRecord
-                .filter(linkIds.contains(Column("id")))
-                .deleteAll(db)
-        }
-
-        let statusIds = try CachedAddressStatusRecord
-            .filter(Column("campaign_id") == campaignId)
-            .fetchAll(db)
-            .compactMap { record -> String? in
-                record.addressId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedAddressId
-                    ? record.id
-                    : nil
-            }
-
-        if !statusIds.isEmpty {
-            try CachedAddressStatusRecord
-                .filter(statusIds.contains(Column("id")))
-                .deleteAll(db)
-        }
-
-        let metadataIds = try CachedAddressCaptureMetadataRecord
-            .filter(Column("campaign_id") == campaignId)
-            .fetchAll(db)
-            .compactMap { record -> String? in
-                record.addressId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedAddressId
-                    ? record.id
-                    : nil
-            }
-
-        if !metadataIds.isEmpty {
-            try CachedAddressCaptureMetadataRecord
-                .filter(metadataIds.contains(Column("id")))
-                .deleteAll(db)
+        let campaignKeys = [campaignId, campaignId.lowercased(), campaignId.uppercased()]
+        // Prefer the address ID over the GeoJSON feature ID, which may
+        // identify different geometry in older downloads.
+        try db.execute(sql: """
+            DELETE FROM cached_addresses WHERE campaign_id IN (?, ?, ?) AND
+                COALESCE(
+                    CASE WHEN json_valid(payload_json) THEN
+                        COALESCE(json_extract(payload_json, '$.properties.id'), json_extract(payload_json, '$.id'))
+                    END,
+                    CASE WHEN instr(id, ':') > 0 THEN substr(id, instr(id, ':') + 1) ELSE id END
+                ) COLLATE NOCASE = ?
+            """, arguments: StatementArguments(campaignKeys + [normalizedAddressId]))
+        for table in [CachedBuildingAddressLinkRecord.databaseTableName, CachedAddressStatusRecord.databaseTableName,
+                      CachedAddressCaptureMetadataRecord.databaseTableName] {
+            try db.execute(sql: "DELETE FROM \(table) WHERE campaign_id IN (?, ?, ?) AND address_id COLLATE NOCASE = ?",
+                           arguments: StatementArguments(campaignKeys + [normalizedAddressId]))
         }
     }
 

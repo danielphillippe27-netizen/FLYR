@@ -43,6 +43,7 @@ struct OfflineSessionStateSnapshot: Codable, Sendable {
     let completedWaypointIds: [String]
     let activeSecondsAccumulator: Double
     let elapsedTime: Double
+    var segmentBreakIndices: [Int]? = nil
 }
 
 struct LocalSessionSnapshot: Sendable {
@@ -238,9 +239,9 @@ private struct LocalSessionEventRecord: Codable, FetchableRecord, PersistableRec
 final class SessionRepository {
     static let shared = SessionRepository()
 
-    private let dbQueue = OfflineDatabase.shared.dbQueue
+    private let dbQueue: DatabaseQueue
 
-    private init() {}
+    init(dbQueue: DatabaseQueue = OfflineDatabase.shared.dbQueue) { self.dbQueue = dbQueue }
 
     func createLocalSession(
         id: UUID,
@@ -339,10 +340,15 @@ final class SessionRepository {
         isPaused: Bool? = nil,
         state: OfflineSessionStateSnapshot? = nil,
         status: String = "active",
-        syncedAt: Date? = nil
+        syncedAt: Date? = nil,
+        pathCoordinates: [CLLocationCoordinate2D]? = nil,
+        segmentBreaks: Set<Int> = []
     ) async {
         let now = Date()
         try? await dbQueue.write { db in
+            // Encode on the database worker. A long route must not block map
+            // interaction, and this snapshot shares the scalar/state transaction.
+            let route = pathCoordinates.map { SessionRouteGeometry.encode($0, breaks: segmentBreaks) } ?? pathGeoJSON
             try db.execute(
                 sql: """
                 UPDATE local_sessions
@@ -365,7 +371,7 @@ final class SessionRepository {
                 """,
                 arguments: [
                     distanceMeters,
-                    pathGeoJSON,
+                    route,
                     pathGeoJSONNormalized,
                     completedCount,
                     flyersDelivered,

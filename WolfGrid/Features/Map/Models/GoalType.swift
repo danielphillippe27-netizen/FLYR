@@ -112,6 +112,8 @@ enum GoalType: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .time:
             return 240
+        case .knocks:
+            return max(100, targetCount)
         default:
             return max(1, targetCount)
         }
@@ -136,6 +138,10 @@ enum GoalType: String, Codable, CaseIterable, Identifiable {
 
     func normalizedAmount(_ amount: Int, for mode: SessionMode, targetCount: Int) -> Int {
         let minAmount = minimumAmount(for: mode)
+        if self == .knocks {
+            // A home goal is independent of how many targets the map currently has.
+            return max(minAmount, amount)
+        }
         let maxAmount = maximumAmount(for: mode, targetCount: targetCount)
         return min(max(minAmount, fixedGoalAmount ?? amount), maxAmount)
     }

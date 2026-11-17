@@ -1,0 +1,34 @@
+[
+  {
+    "attachments" : [
+      {
+        "configurationName" : "Test Scheme Action",
+        "deviceId" : "045BBDF8-B4AD-4C68-BDAF-535D8ECACFFC",
+        "deviceName" : "iPhone 17 Pro",
+        "exportedFileName" : "92DCDC90-7EC3-441C-B570-E63890EA6FFA.txt",
+        "isAssociatedWithFailure" : true,
+        "suggestedHumanReadableName" : "Complete Issue Description.txt"
+      },
+      {
+        "configurationName" : "Test Scheme Action",
+        "deviceId" : "045BBDF8-B4AD-4C68-BDAF-535D8ECACFFC",
+        "deviceName" : "iPhone 17 Pro",
+        "exportedFileName" : "A6136AF1-06EF-488E-AB48-096AFF6DDC4D.png",
+        "isAssociatedWithFailure" : true,
+        "suggestedHumanReadableName" : "App Screenshot_0_A2C38DF6-B8AA-45A3-92F4-0FC5C646E08A.png",
+        "timestamp" : 1794319409.564
+      },
+      {
+        "configurationName" : "Test Scheme Action",
+        "deviceId" : "045BBDF8-B4AD-4C68-BDAF-535D8ECACFFC",
+        "deviceName" : "iPhone 17 Pro",
+        "exportedFileName" : "721F0CFF-FFD6-40BD-B4E3-F7926F1C331F.png",
+        "isAssociatedWithFailure" : true,
+        "suggestedHumanReadableName" : "Element Screenshot_1_4013420F-251A-4E6D-8CA8-A2F123CED067.png",
+        "timestamp" : 1794319409.564
+      }
+    ],
+    "testIdentifier" : "InteractionTests/testQuickActionsDefault()",
+    "testIdentifierURL" : "test://com.apple.xcode/QualityChecks/QualityUITests/InteractionTests/testQuickActionsDefault"
+  }
+]

@@ -67,6 +67,7 @@ final class WolfyMapPrototypeRenderer: NSObject, CustomLayerHost {
     func setGrowthStage(_ value: Int) { lock.lock(); growthStage=min(5,max(1,value)); lock.unlock() }
     private static func color(_ color: WolfyColor, defaultColor: WolfyColor) -> SIMD4<Float> {
         guard color != defaultColor else { return .zero }
+        if color == .originalGrey { return SIMD4(0.30,0.78,0,-1) }
         var r:CGFloat=0,g:CGFloat=0,b:CGFloat=0,a:CGFloat=0
         color.uiColor.getRed(&r,green:&g,blue:&b,alpha:&a)
         return SIMD4(Float(r),Float(g),Float(b),1)
@@ -235,7 +236,8 @@ final class WolfyMapPrototypeRenderer: NSObject, CustomLayerHost {
         if (c.r>=.19 && c.r<=.81 && c.g>=.25 && c.g<=.87 && c.b>=.29 && c.b<=.87) {
             float3 coat = furColor.a>0 ? furColor.rgb : float3(.96,.97,.98);
             float marking = clamp((c.r-.20)/.59,0.0,1.0);
-            c=mix(coat*.96,min(coat*1.04,float3(1.0)),marking);
+            c=furColor.a<0 ? float3(mix(furColor.r,furColor.g,marking))
+                           : mix(coat*.96,min(coat*1.04,float3(1.0)),marking);
         }
         if (eyeColor.a>0 && distance(c,float3(1,.56,.07))<.08) c=eyeColor.rgb;
         if (noseColor.a>0 && v.position.y<-.73 && distance(c,float3(.025,.035,.045))<.04) c=noseColor.rgb;

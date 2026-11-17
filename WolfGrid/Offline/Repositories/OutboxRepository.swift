@@ -146,6 +146,7 @@ struct AddressStatusOutboxPayload: Codable, Sendable {
     let farmExecutionContext: OfflineFarmExecutionPayload?
     let baseRevisions: [String: Int]?
     let overrideReason: String?
+    var undoingMutationId: String? = nil
 }
 
 struct BuildingTouchOutboxPayload: Codable, Sendable {
@@ -372,7 +373,10 @@ struct CampaignMutationConflict: Identifiable, Equatable, Sendable {
     let draftPayloadJSON: String
 
     var acceptsLatestServerStatusAutomatically: Bool {
-        operation == .upsertAddressStatus && reasonCode == "REVISION_CONFLICT"
+        guard operation == .upsertAddressStatus, reasonCode == "REVISION_CONFLICT" else { return false }
+        // A campaign conflict also carries unsaved farm history. Keep it visible for review.
+        guard let payload = OfflineJSONCodec.decode(AddressStatusOutboxPayload.self, from: draftPayloadJSON) else { return false }
+        return payload.farmExecutionContext == nil
     }
 
     enum Attribution: Equatable, Sendable {
@@ -471,7 +475,8 @@ enum CampaignMutationConflictResolver {
 
         switch OutboxOperation(rawValue: entry.operation) {
         case .upsertAddressStatus:
-            guard let addressIds = object["addressIds"] as? [String], !addressIds.isEmpty else {
+            guard object["undoingMutationId"] == nil,
+                  let addressIds = object["addressIds"] as? [String], !addressIds.isEmpty else {
                 return nil
             }
             object["baseRevisions"] = Dictionary(uniqueKeysWithValues: addressIds.map { ($0.lowercased(), canonicalRevision) })
@@ -698,6 +703,25 @@ final class OutboxRepository {
                         AND COALESCE(older.dependency_key, older.entity_type || ':' || older.entity_id)
                             = COALESCE(o.dependency_key, o.entity_type || ':' || o.entity_id)
                         AND older.rowid < o.rowid
+                        -- A farm touch groups many homes. A blocked home must not
+                        -- stall unrelated homes in that touch. Keep create-touch
+                        -- dependencies and overlapping address revisions ordered.
+                        AND NOT (
+                            older.operation = 'upsert_address_status'
+                            AND o.operation = 'upsert_address_status'
+                            AND json_valid(older.payload_json)
+                            AND json_valid(o.payload_json)
+                            AND json_type(older.payload_json, '$.addressIds') = 'array'
+                            AND json_type(o.payload_json, '$.addressIds') = 'array'
+                            AND json_array_length(older.payload_json, '$.addressIds') > 0
+                            AND json_array_length(o.payload_json, '$.addressIds') > 0
+                            AND NOT EXISTS (
+                                SELECT 1
+                                FROM json_each(older.payload_json, '$.addressIds') previous_address
+                                JOIN json_each(o.payload_json, '$.addressIds') current_address
+                                  ON lower(previous_address.value) = lower(current_address.value)
+                            )
+                        )
                   )
                 ORDER BY o.created_at ASC
                 LIMIT ?

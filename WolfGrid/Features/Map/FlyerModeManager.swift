@@ -14,7 +14,7 @@ struct FlyerAddress {
 final class FlyerModeManager: ObservableObject {
     static let proximityThresholdMeters: Double = 15.0
     static let maxProximityThresholdMeters: Double = 25.0
-    static let dwellSeconds: TimeInterval = 5.0
+    static let dwellSeconds = AutoRecordEvidence.defaultDwellSeconds
     static let maxCompletionSpeedMPS: Double = 2.5
 
     @Published private(set) var currentAddress: FlyerAddress?
@@ -27,8 +27,13 @@ final class FlyerModeManager: ObservableObject {
     private var locationCancellable: AnyCancellable?
     private var dwellTimerCancellable: AnyCancellable?
     private var dwellTracker: [UUID: Date] = [:]
+    private var autoRecordEvidence = AutoRecordEvidence()
+    private var completionInFlight = false
     private var completedAddressIds = Set<UUID>()
-    private var parcelAutoCompleteTargets: [SessionParcelAutoCompleteTarget] = []
+    private var parcelAutoCompleteTargets: [SessionParcelAutoCompleteTarget] = [] {
+        didSet { parcelAutoCompleteIndex = nil }
+    }
+    private var parcelAutoCompleteIndex: SessionMapSpatialIndex<SessionParcelAutoCompleteTarget>?
 
     func load(campaignId: UUID, featuresService: MapFeaturesService) async {
         addresses = []
@@ -55,7 +60,13 @@ final class FlyerModeManager: ObservableObject {
         locationCancellable = SessionManager.shared.$currentLocation
             .receive(on: RunLoop.main)
             .sink { [weak self] location in
-                guard let self = self, let location = location else { return }
+                guard let self else { return }
+                guard let location else {
+                    self.dwellTracker.removeAll()
+                    self.autoRecordEvidence.resetDwell()
+                    self.currentAddress = nil
+                    return
+                }
                 Task { @MainActor in
                     await self.checkProximity(location: location)
                 }
@@ -90,6 +101,7 @@ final class FlyerModeManager: ObservableObject {
         addresses = []
         currentAddress = nil
         dwellTracker = [:]
+        autoRecordEvidence = AutoRecordEvidence()
         completedAddressIds = []
         parcelAutoCompleteTargets = []
     }
@@ -126,14 +138,32 @@ final class FlyerModeManager: ObservableObject {
         })
     }
 
-    private func checkProximity(location: CLLocation) async {
+    private func checkProximity(location _: CLLocation) async {
+        guard !completionInFlight else { return }
+        let session = SessionManager.shared
+        guard session.isActive, !session.isPaused, session.sessionMode == .flyer,
+              let location = session.trustedLocationForVisits else {
+            autoRecordEvidence.resetDwell()
+            dwellTracker.removeAll()
+            currentAddress = nil
+            return
+        }
+        let observedSessionId = session.sessionId
         guard !SessionManager.shared.isMapEditing else {
+            autoRecordEvidence.resetDwell()
             dwellTracker.removeAll()
             currentAddress = nil
             return
         }
         let threshold = adaptiveThresholdMeters(for: location)
         let renderedAddress = await renderedTargetProvider?(location, threshold)
+        guard !completionInFlight, session.isActive, session.sessionMode == .flyer,
+              session.sessionId == observedSessionId, !session.isPaused,
+              session.trustedLocationForVisits?.timestamp == location.timestamp else {
+            autoRecordEvidence.resetDwell()
+            dwellTracker.removeAll()
+            return
+        }
         var candidateAddresses = addresses
         if let renderedAddress,
            !completedAddressIds.contains(renderedAddress.id),
@@ -144,11 +174,14 @@ final class FlyerModeManager: ObservableObject {
         guard !candidateAddresses.isEmpty else {
             currentAddress = nil
             dwellTracker = [:]
+            autoRecordEvidence.resetDwell()
             return
         }
 
         // Drive-by guard: don't auto-complete while moving too fast.
-        if location.speed >= 0, location.speed > Self.maxCompletionSpeedMPS {
+        if location.speed >= Self.maxCompletionSpeedMPS {
+            dwellTracker.removeAll()
+            autoRecordEvidence.resetDwell()
             currentAddress = nearestAddress(to: location, within: candidateAddresses)
             return
         }
@@ -178,7 +211,11 @@ final class FlyerModeManager: ObservableObject {
             return location.distance(from: addrLocation) <= threshold
         })
 
-        guard let matchedAddress else { return }
+        guard let matchedAddress else {
+            autoRecordEvidence.resetDwell()
+            dwellTracker.removeAll()
+            return
+        }
 
         let addressId = matchedAddress.id
         let now = Date()
@@ -186,11 +223,16 @@ final class FlyerModeManager: ObservableObject {
         if dwellTracker[addressId] == nil {
             dwellTracker[addressId] = now
         }
-        guard now.timeIntervalSince(enteredAt) >= Self.dwellSeconds else { return }
+        let hasEvidence = autoRecordEvidence.observe(
+            sessionId: observedSessionId, targetId: addressId.uuidString, location: location,
+            dwellSeconds: Self.dwellSeconds
+        )
+        guard now.timeIntervalSince(enteredAt) >= Self.dwellSeconds, hasEvidence else { return }
 
         guard let campaignId = SessionManager.shared.campaignId else { return }
         let sessionId = SessionManager.shared.sessionId
-        let location = SessionManager.shared.currentLocation
+        completionInFlight = true
+        defer { completionInFlight = false }
         let completionStatus = automaticStatusForAddress?(addressId) ?? .delivered
         if completionStatus == .delivered {
             do {
@@ -210,6 +252,8 @@ final class FlyerModeManager: ObservableObject {
             }
         }
 
+        guard session.sessionId == observedSessionId else { return }
+        autoRecordEvidence.didComplete(at: location)
         onAddressCompleted?(addressId, completionStatus)
         completedAddressIds.insert(addressId)
 
@@ -233,7 +277,11 @@ final class FlyerModeManager: ObservableObject {
         }
         var matchedAddresses: [UUID: FlyerAddress] = [:]
 
-        for target in parcelAutoCompleteTargets where target.contains(coordinate) {
+        guard let bounds = SessionMapBounds.around(coordinate, meters: 0) else { return nil }
+        if parcelAutoCompleteIndex == nil {
+            parcelAutoCompleteIndex = SessionMapSpatialIndex(parcelAutoCompleteTargets, bounds: \.spatialBounds)
+        }
+        for target in parcelAutoCompleteIndex?.matching(bounds) ?? [] where target.contains(coordinate) {
             let activeAddressIds = target.addressIds.filter { addressId in
                 !completedAddressIds.contains(addressId) && candidatesById[addressId] != nil
             }

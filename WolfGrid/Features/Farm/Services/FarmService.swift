@@ -66,7 +66,7 @@ actor FarmService {
         
         let decoder = await MainActor.run { JSONDecoder.supabaseDates }
         let dbRows: [FarmDBRow] = try decoder.decode([FarmDBRow].self, from: responseData)
-        var farms = dbRows.map { $0.toFarm() }
+        var farms = try await resolveSavedRounds(dbRows.map { $0.toFarm() })
         if refreshCounts {
             for index in farms.indices {
                 farms[index] = await farmWithCurrentHomeCount(farms[index])
@@ -77,7 +77,7 @@ actor FarmService {
         return farms
     }
     
-    func fetchFarm(id: UUID) async throws -> Farm? {
+    func fetchFarm(id: UUID, refreshCount: Bool = true) async throws -> Farm? {
         if !NetworkMonitor.shared.isOnline {
             return await offlineRepository.getCachedFarm(id: id)
         }
@@ -91,9 +91,43 @@ actor FarmService {
         
         let decoder = await MainActor.run { JSONDecoder.supabaseDates }
         let dbRow: FarmDBRow = try decoder.decode(FarmDBRow.self, from: response.data)
-        let farm = await farmWithCurrentHomeCount(dbRow.toFarm())
+        let decoded = try await resolveSavedRounds([dbRow.toFarm()])[0]
+        let farm = refreshCount ? await farmWithCurrentHomeCount(decoded) : decoded
+        try Task.checkCancellation()
         await offlineRepository.upsertFarm(farm)
         return farm
+    }
+
+    struct SavedRound: Decodable {
+        let id: UUID
+        let active_cycle_number: Int
+    }
+
+    // PostgreSQL views retain their original column list when the base table
+    // gains columns. Older farms_with_geojson views omit active_cycle_number.
+    private func resolveSavedRounds(_ farms: [Farm]) async throws -> [Farm] {
+        try await Self.resolveSavedRounds(farms) { ids in
+            try await self.client.from("farms")
+                .select("id,active_cycle_number")
+                .in("id", values: ids.map(\.uuidString))
+                .execute().value
+        }
+    }
+
+    static func resolveSavedRounds(
+        _ farms: [Farm],
+        load: ([UUID]) async throws -> [SavedRound]
+    ) async throws -> [Farm] {
+        let missing = farms.filter { $0.activeCycleNumber == nil }.map(\.id)
+        guard !missing.isEmpty else { return farms }
+        let rounds = try await load(missing)
+        return farms.map { farm in
+            var resolved = farm
+            if resolved.activeCycleNumber == nil {
+                resolved.activeCycleNumber = rounds.first { $0.id == farm.id && $0.active_cycle_number > 0 }?.active_cycle_number
+            }
+            return resolved
+        }
     }
 
     // Map edits change the linked campaign's address records; the stored farm
@@ -213,11 +247,16 @@ actor FarmService {
 
     func linkedCampaignId(farmId: UUID) async -> UUID? {
         if !NetworkMonitor.shared.isOnline {
-            let touches = await offlineRepository.getCachedTouches(farmId: farmId)
-            if let id = touches.compactMap(\.campaignId).first { return id }
-            return await offlineRepository.getCachedAddresses(farmId: farmId).compactMap(\.campaignId).first
+            return await cachedLinkedCampaignId(farmId: farmId)
         }
         return await fetchLinkedCampaignId(farmId: farmId)
+    }
+
+    func cachedLinkedCampaignId(farmId: UUID) async -> UUID? {
+        if let id = await offlineRepository.getCachedLinkedCampaign(farmId: farmId) { return id }
+        // Older installs may only have a touch/address cache. Use it only when
+        // unambiguous; choosing an arbitrary historical campaign hides map edits.
+        return await offlineRepository.getUnambiguousLegacyCampaign(farmId: farmId)
     }
 
     func fetchAddresses(farmId: UUID) async throws -> [FarmAddressViewRow] {
@@ -573,13 +612,14 @@ actor FarmService {
                 .execute()
 
             let row = try JSONDecoder().decode(LinkedCampaignRow.self, from: response.data)
+            await offlineRepository.cacheLinkedCampaign(farmId: farmId, campaignId: row.linkedCampaignId)
             return row.linkedCampaignId
         } catch {
             guard !isMissingColumnError(error, column: "linked_campaign_id") else {
                 return nil
             }
             print("⚠️ [FarmService] Failed to load linked campaign for farm \(farmId.uuidString): \(error)")
-            return nil
+            return await cachedLinkedCampaignId(farmId: farmId)
         }
     }
     

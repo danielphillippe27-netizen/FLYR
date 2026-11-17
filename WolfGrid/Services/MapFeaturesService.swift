@@ -1001,6 +1001,23 @@ final class MapFeaturesService: ObservableObject {
         return AddressFeatureCollection(type: "FeatureCollection", features: snapshot.addresses)
     }
 
+    private func rawAddressPins(for campaignId: String) -> [AddressFeature] {
+        (isScopedToCampaign(campaignId) ? addresses : featureSnapshotsByCampaign[campaignId.lowercased()]?.addresses)?.features ?? []
+    }
+
+    func hasRawAddressPins(for campaignId: String) -> Bool {
+        !rawAddressPins(for: campaignId).isEmpty
+    }
+
+    func hiddenAddressPins(for campaignId: String) -> [AddressFeature] {
+        let edits = CampaignMapEditStore.shared.storedState(for: campaignId).features
+        var seen = Set<CampaignMapItem>()
+        return rawAddressPins(for: campaignId).filter {
+            let item = CampaignMapEdits.addressItem($0)
+            return edits[item.id]?.hidden == true && seen.insert(item).inserted
+        }
+    }
+
     func parcels(for campaignId: String) -> ParcelFeatureCollection? {
         guard let snapshot = correctedSnapshot(for: campaignId) else { return nil }
         return ParcelFeatureCollection(type: "FeatureCollection", features: snapshot.parcels)
@@ -1289,7 +1306,9 @@ final class MapFeaturesService: ObservableObject {
     // MARK: - Campaign All Features (Buildings + Addresses + Roads)
     
     /// Fetch all map features for a campaign from the canonical map bundle.
-    func fetchAllCampaignFeatures(campaignId: String, forceRefresh: Bool = false) async {
+    func fetchAllCampaignFeatures(
+        campaignId: String, forceRefresh: Bool = false, foregroundBudget: Duration? = nil
+    ) async {
         let debugLoadStartedAt = Date()
         let trace = PerfTrace.begin("campaign_open", "fetch_all_campaign_features", fields: [
             "campaign": campaignId,
@@ -1633,7 +1652,8 @@ final class MapFeaturesService: ObservableObject {
                 requestId: requestId,
                 localSignature: nil,
                 startedAt: debugLoadStartedAt,
-                timeoutNanoseconds: nil
+                allowPreparingTilesFallback: !loadedCachedFirstDrawBundle,
+                foregroundBudget: foregroundBudget
             )
             if canonicalLoaded {
                 isLoading = false
@@ -1686,10 +1706,18 @@ final class MapFeaturesService: ObservableObject {
         storeCurrentFeatureSnapshot(campaignId: campaignId)
     }
 
-    private enum CanonicalBundleTimedResult: Sendable {
-        case fetched(CampaignMapBundleFetchResult)
-        case failed(String)
-        case timedOut
+    private var openingRefreshCampaignIdLower: String?
+    private var openingRefreshDeadline: Date?
+
+    func prioritizeInitialMapRender(campaignId: String) {
+        openingRefreshCampaignIdLower = campaignId.lowercased()
+        openingRefreshDeadline = Date().addingTimeInterval(8)
+    }
+
+    func finishInitialMapRender(campaignId: String) {
+        guard openingRefreshCampaignIdLower == campaignId.lowercased() else { return }
+        openingRefreshCampaignIdLower = nil
+        openingRefreshDeadline = nil
     }
 
     @discardableResult
@@ -1714,12 +1742,21 @@ final class MapFeaturesService: ObservableObject {
         canonicalBundleRefreshSignature = signatureKey
         canonicalBundleRefreshTask = Task { [weak self] in
             guard let self else { return false }
+            // Replacing cached sources during symbol placement can restart the
+            // entire draw. Let the usable local map finish first. The deadline
+            // also allows refresh when optional style resources never settle.
+            while self.openingRefreshCampaignIdLower == campaignIdLower,
+                  let deadline = self.openingRefreshDeadline, deadline > Date() {
+                do { try await Task.sleep(for: .milliseconds(100)) }
+                catch { return false }
+            }
+            guard !Task.isCancelled,
+                  self.activeCampaignIdLower == campaignIdLower else { return false }
             let loaded = await self.fetchCanonicalCampaignMapBundle(
                 campaignId: campaignId,
                 requestId: nil,
                 localSignature: localSignature,
-                startedAt: Date(),
-                timeoutNanoseconds: nil
+                startedAt: Date()
             )
             if self.canonicalBundleRefreshCampaignIdLower == campaignIdLower,
                self.canonicalBundleRefreshSignature == signatureKey {
@@ -1739,76 +1776,8 @@ final class MapFeaturesService: ObservableObject {
         requestId: UUID?,
         localSignature: String?,
         startedAt debugStartedAt: Date,
-        timeoutNanoseconds: UInt64?
-    ) async -> Bool {
-        if let timeoutNanoseconds {
-            return await withTaskGroup(of: CanonicalBundleTimedResult.self) { group in
-                group.addTask {
-                    guard NetworkMonitor.shared.isOnline else {
-                        return .failed("offline")
-                    }
-
-                    do {
-                        let result = try await BuildingLinkService.shared.fetchCanonicalCampaignMapBundle(
-                            campaignId: campaignId,
-                            localSignature: localSignature
-                        )
-                        return .fetched(result)
-                    } catch {
-                        return .failed(error.localizedDescription)
-                    }
-                }
-                group.addTask {
-                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                    return .timedOut
-                }
-
-                guard let first = await group.next() else {
-                    group.cancelAll()
-                    return false
-                }
-                group.cancelAll()
-                switch first {
-                case .fetched(let result):
-                    return await self.persistAndApplyCanonicalCampaignMapBundleResult(
-                        result,
-                        campaignId: campaignId,
-                        requestId: requestId,
-                        startedAt: debugStartedAt
-                    )
-                case .failed(let errorDescription):
-                    guard self.isActiveCampaignRequest(campaignId: campaignId, requestId: requestId) else { return false }
-                    self.canonicalBundleRefreshResultByCampaign[campaignId.lowercased()] = "failed"
-                    print(
-                        "🧪 [MAP_DEBUG] canonical_map_bundle_failed campaign=\(campaignId) " +
-                        "ms=\(Int(Date().timeIntervalSince(debugStartedAt) * 1000)) error=\(errorDescription)"
-                    )
-                    return false
-                case .timedOut:
-                    self.canonicalBundleRefreshResultByCampaign[campaignId.lowercased()] = "timeout"
-                    print(
-                        "🧪 [MAP_DEBUG] canonical_map_bundle_timeout campaign=\(campaignId) " +
-                        "waitedMs=\(Int(Double(timeoutNanoseconds) / 1_000_000.0)) action=bundle_only_retry"
-                    )
-                    return false
-                }
-            }
-        }
-
-        return await fetchCanonicalCampaignMapBundleOnce(
-            campaignId: campaignId,
-            requestId: requestId,
-            localSignature: localSignature,
-            startedAt: debugStartedAt
-        )
-    }
-
-    @discardableResult
-    private func fetchCanonicalCampaignMapBundleOnce(
-        campaignId: String,
-        requestId: UUID?,
-        localSignature: String?,
-        startedAt debugStartedAt: Date
+        allowPreparingTilesFallback: Bool = false,
+        foregroundBudget: Duration? = nil
     ) async -> Bool {
         guard NetworkMonitor.shared.isOnline else { return false }
         let expectedUser = AuthManager.shared.user?.id
@@ -1818,34 +1787,48 @@ final class MapFeaturesService: ObservableObject {
             "hasLocalSignature": localSignature != nil
         ])
         do {
-            let result = try await BuildingLinkService.shared.fetchCanonicalCampaignMapBundle(
-                campaignId: campaignId,
-                localSignature: localSignature,
-                onTilesReady: { [weak self] tiles in
-                    await MainActor.run {
-                        guard let self, self.isActiveCampaignRequest(campaignId: campaignId, requestId: requestId),
-                              AuthManager.shared.user?.id == expectedUser,
-                              WorkspaceContext.shared.workspaceId == expectedWorkspace,
-                              (self.buildings?.features.isEmpty ?? true),
-                              (self.addresses?.features.isEmpty ?? true),
-                              let manifest = tiles.diamondManifest(campaignId: campaignId) else { return }
-                        _ = CanonicalTileHTTP.shared.registerIfPresent(tiles)
-                        self.earlyTileCampaignId = campaignId.lowercased()
-                        self.diamondManifest = manifest
-                        PerfTrace.event("campaign_open", "tiles_available_before_field_data", fields: ["campaign": campaignId])
+            let fetch: @Sendable () async throws -> CampaignMapBundleFetchResult = { [weak self] in
+                try await BuildingLinkService.shared.fetchCanonicalCampaignMapBundle(
+                    campaignId: campaignId,
+                    localSignature: localSignature,
+                    allowPreparingTilesFallback: allowPreparingTilesFallback,
+                    onTilesReady: { [weak self] tiles in
+                        await MainActor.run {
+                            guard let self, foregroundBudget == nil || self.error == nil,
+                                  self.isActiveCampaignRequest(campaignId: campaignId, requestId: requestId),
+                                  AuthManager.shared.user?.id == expectedUser,
+                                  WorkspaceContext.shared.workspaceId == expectedWorkspace,
+                                  (self.buildings?.features.isEmpty ?? true),
+                                  (self.addresses?.features.isEmpty ?? true),
+                                  let manifest = tiles.diamondManifest(campaignId: campaignId) else { return }
+                            _ = CanonicalTileHTTP.shared.registerIfPresent(tiles)
+                            self.earlyTileCampaignId = campaignId.lowercased()
+                            self.diamondManifest = manifest
+                            PerfTrace.event("campaign_open", "tiles_available_before_field_data", fields: ["campaign": campaignId])
+                        }
                     }
-                }
-            )
+                )
+            }
+            let result = if let foregroundBudget {
+                try await FieldConnection.within(foregroundBudget, operation: fetch)
+            } else {
+                try await fetch()
+            }
             let didApply = await persistAndApplyCanonicalCampaignMapBundleResult(
                 result,
                 campaignId: campaignId,
                 requestId: requestId,
                 startedAt: debugStartedAt
             )
+            if didApply { self.error = nil }
             trace.end(status: didApply ? "success" : "not_applied")
             return didApply
         } catch {
             guard isActiveCampaignRequest(campaignId: campaignId, requestId: requestId) else { return false }
+            if foregroundBudget != nil, let requestId, (error as? URLError)?.code == .timedOut {
+                // Finish warming a cold farm after the foreground wait expires.
+                startCanonicalMapBundleRefresh(campaignId: campaignId, requestId: requestId, localSignature: localSignature)
+            }
             canonicalBundleRefreshResultByCampaign[campaignId.lowercased()] = "failed"
             print(
                 "🧪 [MAP_DEBUG] canonical_map_bundle_failed campaign=\(campaignId) " +
@@ -2012,12 +1995,15 @@ final class MapFeaturesService: ObservableObject {
             campaignId: campaignId,
             into: bundle.buildings
         )
+        let mergedAddresses = await campaignRepository.mergingPendingAddressMutations(
+            campaignId: campaignId, into: bundle.addresses
+        )
         guard isActiveCampaignRequest(campaignId: campaignId, requestId: requestId) else { return }
 
         let filteredBuildings = filteredRenderableBuildingCollection(mergedBuildings)
         let filteredParcels = bundle.parcels
         self.buildings = filteredBuildings
-        self.addresses = bundle.addresses
+        self.addresses = mergedAddresses
         self.parcels = filteredParcels
         self.roads = bundle.roads
         self.diamondManifest = nil

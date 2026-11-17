@@ -28,6 +28,8 @@ final class FarmDetailViewModel: ObservableObject {
     @Published var recommendations: [FarmRecommendation] = []
     
     @Published var isLoading = false
+    @Published private(set) var isLoadingFarmArea = true
+    @Published private(set) var isLoadingRoundProgress = true
     @Published var errorMessage: String?
     
     private let farmService = FarmService.shared
@@ -43,94 +45,143 @@ final class FarmDetailViewModel: ObservableObject {
     // MARK: - Load Farm Data
     
     func loadFarmData() async {
+        guard !isLoading else { return }
         let trace = PerfTrace.begin("farm_open", "load_details", fields: ["farm": farmId.uuidString])
         isLoading = true
+        isLoadingFarmArea = farm == nil || primaryCampaignIdForMap == nil
+        isLoadingRoundProgress = true
         errorMessage = nil
         defer {
             isLoading = false
-            trace.end(status: farm == nil ? "error" : "ready")
+            isLoadingFarmArea = false
+            isLoadingRoundProgress = false
+        }
+
+        async let cachedFarm = FarmOfflineRepository.shared.getCachedFarm(id: farmId)
+        async let cachedLink = farmService.cachedLinkedCampaignId(farmId: farmId)
+        if let savedFarm = await cachedFarm { farm = savedFarm }
+        if let campaign = await cachedLink { linkedCampaignId = campaign }
+        let firstReady = farm != nil && primaryCampaignIdForMap != nil
+        let cachedCycle = farm?.activeCycleNumber
+        let cachedCampaign = primaryCampaignIdForMap
+        if firstReady {
+            isLoadingFarmArea = false
+            trace.end(status: "cache_ready")
         }
 
         async let farmTask: Void = loadFarm()
+        async let linkedCampaignTask: Void = loadLinkedCampaign()
         async let touchesTask: Void = loadTouches()
         async let leadsTask: Void = loadLeads()
-        async let linkedCampaignTask: Void = loadLinkedCampaign()
-        async let visitsTask: Void = loadVisitedHomes()
         async let activityTask: Void = loadActivity()
 
-        _ = await (farmTask, touchesTask, leadsTask, linkedCampaignTask, visitsTask, activityTask)
+        if let cachedCycle, let cachedCampaign {
+            await loadCachedRoundProgress(cycle: cachedCycle, campaign: cachedCampaign)
+        }
+        _ = await (farmTask, linkedCampaignTask)
+        isLoadingFarmArea = false
+        if !firstReady { trace.end(status: farm == nil ? "unavailable" : "ready") }
+        guard farm != nil, !Task.isCancelled else { return }
+        let shouldReloadProgress = farm?.activeCycleNumber != cachedCycle || primaryCampaignIdForMap != cachedCampaign
+        async let visitsTask: Void = loadVisitedHomes(reloadCache: shouldReloadProgress)
+        async let countTask: Void = refreshHomeCount()
+        _ = await (touchesTask, leadsTask, visitsTask, countTask, activityTask)
 
         recalculateCycles()
-        
-        // Calculate upcoming touches
         calculateUpcomingTouches()
-        
-        // Generate recommendations
         generateRecommendations()
     }
-    
+
     private func loadFarm() async {
-        if farm == nil {
-            farm = await FarmOfflineRepository.shared.getCachedFarm(id: farmId)
-        }
         do {
-            farm = try await farmService.fetchFarm(id: farmId)
+            if let loaded = try await FieldConnection.within(operation: { [farmId, farmService] in
+                try await farmService.fetchFarm(id: farmId, refreshCount: false)
+            }) {
+                farm = loaded
+            } else if farm == nil {
+                errorMessage = "This farm isn’t saved on this device. Reconnect and try again."
+            }
         } catch {
-            if farm == nil {
+            if farm == nil && !Task.isCancelled {
                 errorMessage = "Failed to load farm: \(error.localizedDescription)"
             }
-            print("❌ [FarmDetailViewModel] Error loading farm: \(error)")
         }
     }
-    
+
+    private func refreshHomeCount() async {
+        guard let farm, NetworkMonitor.shared.isOnline,
+              let refreshed = try? await FieldConnection.within(operation: { [farmService] in
+                  await farmService.farmWithCurrentHomeCount(farm)
+              }), self.farm?.activeCycleNumber == refreshed.activeCycleNumber else { return }
+        self.farm?.addressCount = refreshed.addressCount
+    }
+
     private func loadTouches() async {
         do {
-            touches = try await touchService.fetchTouches(farmId: farmId)
+            let saved = await FarmOfflineRepository.shared.getCachedTouches(farmId: farmId)
+            if touches.isEmpty { touches = saved }
+            let fresh = try await FieldConnection.within { [farmId, touchService] in
+                try await touchService.fetchTouches(farmId: farmId)
+            }
+            let pending = await FarmOfflineRepository.shared.getCachedTouches(farmId: farmId, dirtyOnly: true)
+            let pendingIds = Set(pending.map(\.id))
+            touches = fresh.filter { !pendingIds.contains($0.id) } + pending
             touchesLoadFailed = false
         } catch {
             touchesLoadFailed = true
-            errorMessage = "Failed to load touches: \(error.localizedDescription)"
             print("❌ [FarmDetailViewModel] Error loading touches: \(error)")
         }
     }
     
     private func loadLeads() async {
         do {
-            leads = try await leadService.fetchLeads(farmId: farmId)
+            if leads.isEmpty { leads = await FarmOfflineRepository.shared.getCachedLeads(farmId: farmId) }
+            leads = try await FieldConnection.within { [farmId, leadService] in
+                try await leadService.fetchLeads(farmId: farmId)
+            }
             leadsLoadFailed = false
         } catch {
             leadsLoadFailed = true
-            errorMessage = "Failed to load leads: \(error.localizedDescription)"
             print("❌ [FarmDetailViewModel] Error loading leads: \(error)")
         }
     }
 
     private func loadActivity() async {
+        guard NetworkMonitor.shared.isOnline else {
+            activityLoadFailed = sessions.isEmpty
+            return
+        }
         do {
-            let records = try await SessionsAPI.shared.fetchSessionsForFarm(farmId: farmId)
+            let records = try await FieldConnection.within { [farmId] in
+                try await SessionsAPI.shared.fetchSessionsForFarm(farmId: farmId)
+            }
             guard let userId = AuthManager.shared.user?.id else {
                 throw NSError(domain: "FarmDetailViewModel", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not signed in"])
             }
-            async let direct = FieldLeadsService.shared.fetchLeadsForFarm(userId: userId, farmId: farmId)
-            let sessionLeads = try await withThrowingTaskGroup(of: [FieldLead].self) { group in
-                var pending = records.filter { $0.id != nil }.makeIterator()
-                for _ in 0..<4 {
-                    if let session = pending.next(), let id = session.id {
-                        group.addTask {
-                            try await FieldLeadsService.shared.fetchLeads(userId: session.user_id, sessionId: id)
+            async let direct = FieldConnection.within { [farmId] in
+                try await FieldLeadsService.shared.fetchLeadsForFarm(userId: userId, farmId: farmId)
+            }
+            async let sessionLeads = FieldConnection.within {
+                try await withThrowingTaskGroup(of: [FieldLead].self) { group in
+                    var pending = records.filter { $0.id != nil }.makeIterator()
+                    for _ in 0..<4 {
+                        if let session = pending.next(), let id = session.id {
+                            group.addTask {
+                                try await FieldLeadsService.shared.fetchLeads(userId: session.user_id, sessionId: id)
+                            }
                         }
                     }
-                }
-                var result: [FieldLead] = []
-                while let batch = try await group.next() {
-                    result.append(contentsOf: batch)
-                    if let session = pending.next(), let id = session.id {
-                        group.addTask {
-                            try await FieldLeadsService.shared.fetchLeads(userId: session.user_id, sessionId: id)
+                    var result: [FieldLead] = []
+                    while let batch = try await group.next() {
+                        result.append(contentsOf: batch)
+                        if let session = pending.next(), let id = session.id {
+                            group.addTask {
+                                try await FieldLeadsService.shared.fetchLeads(userId: session.user_id, sessionId: id)
+                            }
                         }
                     }
+                    return result
                 }
-                return result
             }
             let captured = try await direct + sessionLeads
             sessions = records
@@ -142,23 +193,50 @@ final class FarmDetailViewModel: ObservableObject {
         }
     }
 
-    private func loadVisitedHomes() async {
-        do {
-            let progress = try await farmService.fetchVisitedHomeCount(farmId: farmId)
-            visitedHomeCount = progress.homes
-            homeVisitCount = progress.visits
-            homeVisitCountIsMinimum = progress.minimum
-        } catch {
+    private func loadCachedRoundProgress(cycle: Int, campaign: UUID) async {
+        let cached = try? await CampaignRepository.shared.roundStatuses(
+            campaignId: campaign, cycle: cycle, requireSnapshot: true
+        )
+        guard farm?.activeCycleNumber == cycle, primaryCampaignIdForMap == campaign else { return }
+        visitedHomeCount = cached?.values.filter { $0.status.countsAsSessionDoor }.count
+    }
+
+    private func loadVisitedHomes(reloadCache: Bool) async {
+        defer { isLoadingRoundProgress = false }
+        guard let cycle = farm?.activeCycleNumber, let campaign = primaryCampaignIdForMap else {
             visitedHomeCount = nil
-            homeVisitCount = nil
-            print("❌ [FarmDetailViewModel] Error loading home visits: \(error)")
+            return
+        }
+        if reloadCache {
+            visitedHomeCount = nil
+            await loadCachedRoundProgress(cycle: cycle, campaign: campaign)
+        }
+        guard NetworkMonitor.shared.isOnline else { return }
+        async let rows = FieldConnection.within {
+            try await VisitsAPI.shared.fetchStatuses(campaignId: campaign, farmCycleNumber: cycle)
+        }
+        async let progress = FieldConnection.within { [farmId, farmService] in
+            try await farmService.fetchVisitedHomeCount(farmId: farmId)
+        }
+        if let roundRows = try? await rows, farm?.activeCycleNumber == cycle {
+            visitedHomeCount = roundRows.values.filter { $0.status.countsAsSessionDoor }.count
+        }
+        if let totals = try? await progress {
+            homeVisitCount = totals.visits
+            homeVisitCountIsMinimum = totals.minimum
         }
     }
 
     private func loadLinkedCampaign() async {
         let trace = PerfTrace.begin("farm_open", "linked_campaign", fields: ["farm": farmId.uuidString])
-        linkedCampaignId = await farmService.linkedCampaignId(farmId: farmId)
-        trace.end(status: linkedCampaignId == nil ? "unavailable" : "ready")
+        do {
+            linkedCampaignId = try await FieldConnection.within { [farmId, farmService] in
+                await farmService.linkedCampaignId(farmId: farmId)
+            }
+            trace.end(status: linkedCampaignId == nil ? "unavailable" : "ready")
+        } catch {
+            trace.end(status: linkedCampaignId == nil ? "unavailable" : "cache")
+        }
     }
 
     func loadAddresses(reset: Bool = false) async {
@@ -395,6 +473,17 @@ final class FarmDetailViewModel: ObservableObject {
         await ensureSessionExecutionContext(type: .flyer, campaignId: campaignId)
     }
 
+    static func resolveFarmForSession(
+        cached: Farm, refresh: @escaping @Sendable () async throws -> Farm?
+    ) async throws -> Farm? {
+        do {
+            return try await FieldConnection.within(FieldConnection.roundLookupBudget, operation: refresh)
+        } catch where FieldConnection.allowsCachedRound(after: error) {
+            PerfTrace.event("session_start", "farm_round_cache_fallback")
+            return cached
+        }
+    }
+
     func ensureSessionExecutionContext(type: FarmTouchType, campaignId: UUID?) async -> FarmExecutionContext? {
         guard let farm else {
             errorMessage = "Farm details are still loading."
@@ -406,17 +495,29 @@ final class FarmDetailViewModel: ObservableObject {
             return nil
         }
 
-        let cycle = cycles
-            .sorted { $0.startDate < $1.startDate }
-            .last { $0.startDate <= Date() }
-            ?? cycles.sorted { $0.startDate < $1.startDate }.first
+        if NetworkMonitor.shared.isOnline {
+            do {
+                guard let resolved = try await Self.resolveFarmForSession(cached: farm, refresh: { [farmService] in
+                    try await farmService.fetchFarm(id: farm.id, refreshCount: false)
+                }) else {
+                    errorMessage = "Saved round unavailable. Refresh and retry."
+                    return nil
+                }
+                self.farm = resolved
+            } catch {
+                errorMessage = "Couldn’t load the saved round. Connect and retry."
+                return nil
+            }
+        }
+        guard let savedFarm = self.farm, let cycleNumber = savedFarm.activeCycleNumber else {
+            errorMessage = "Connect once to load this Farm’s saved round."; return nil
+        }
 
         do {
             let persisted = try await touchService.createSessionTouchLocally(
                 FarmTouch(
                     farmId: farm.id,
-                    cycleNumber: cycle?.cycleNumber ?? FarmCycleResolver.nextCycleNumber(
-                        existingTouches: touches, touchesPerInterval: max(1, farm.touchesPerInterval ?? farm.frequency)),
+                    cycleNumber: cycleNumber,
                     date: Date(),
                     type: type,
                     mode: type.defaultModeRawValue,
@@ -435,7 +536,7 @@ final class FarmDetailViewModel: ObservableObject {
                 touchDate: persisted.date,
                 touchType: persisted.type,
                 campaignId: campaignId,
-                cycleNumber: persisted.cycleNumber ?? cycle?.cycleNumber,
+                cycleNumber: persisted.cycleNumber ?? cycleNumber,
                 cycleName: nil
             )
         } catch {

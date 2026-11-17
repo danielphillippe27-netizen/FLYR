@@ -1,0 +1,106 @@
+{
+  "farm": "Bowmanville Farm",
+  "device": "iPhone 18 Pro Max",
+  "device_os": "iOS 27.0.1",
+  "configuration": "Debug",
+  "date": "2026-11-04",
+  "method": "Physical-device UI check: cold app launch, existing signed-in account, tap farm map, wait for map status with loaded sources and rendered-building flag; screenshot captured after readiness. Navigation to the farm is outside the map measurement. Absolute UI timings include XCTest synchronization.",
+  "runs": [
+    {
+      "run": "online_before",
+      "network": "online",
+      "detail_seconds": 1.6087900416605407,
+      "map_seconds": 33.498059000005014,
+      "result": "passed"
+    },
+    {
+      "run": "online_after",
+      "network": "online",
+      "detail_seconds": 1.9623915000120178,
+      "map_seconds": 15.431160458334489,
+      "result": "passed"
+    },
+    {
+      "run": "online_after_repeat",
+      "network": "online",
+      "detail_seconds": 1.8222401250095572,
+      "map_seconds": 15.087359750003088,
+      "result": "passed",
+      "visual_verification": "Buildings and house-number labels visible in captured screenshot."
+    },
+    {
+      "run": "offline_after",
+      "network": "offline",
+      "detail_seconds": 1.8613502083317144,
+      "map_seconds": 14.038182333330042,
+      "result": "passed",
+      "visual_verification": "Saved house-number labels visible at Trudeau Drive / Galbraith Court in screenshot; Airplane Mode on and Wi-Fi off."
+    },
+    {
+      "run": "online_after_radio_restore",
+      "network": "online",
+      "detail_seconds": 1.842882291675778,
+      "map_seconds": 19.610184624994872,
+      "result": "passed"
+    },
+    {
+      "run": "offline_rendered_numbers_and_pans",
+      "network": "offline",
+      "detail_seconds": 1.8528747083328199,
+      "map_seconds": 14.312979583322885,
+      "result": "passed",
+      "rendered_number_counts": [
+        261,
+        261,
+        317,
+        286
+      ]
+    },
+    {
+      "run": "online_rendered_numbers_and_pans",
+      "network": "online",
+      "detail_seconds": 1.8187230416660896,
+      "map_seconds": 15.982612541673006,
+      "result": "passed",
+      "rendered_number_counts": [
+        264,
+        264,
+        315,
+        315
+      ]
+    }
+  ],
+  "online_map_source_readiness_seconds": {
+    "before": 26.775,
+    "after": 8.056
+  },
+  "offline": {
+    "result": "passed",
+    "map_seconds": 14.312979583322885,
+    "radios": "Airplane Mode=1, Wi-Fi=0",
+    "verification": "Rendered-number query and screenshots at the opening view plus three pans. Saved labels visible at Trudeau Drive / Galbraith Court, Mearns Avenue / Barley Mill Crescent, and Concession Street East.",
+    "radio_restoration": "Recovery test passed: Airplane Mode off, Wi-Fi on. App relaunched without test environment to end keep-awake.",
+    "scope": "Saved numbers in four tested viewports. New temporary Mapbox lookups require internet. This is not a full audit of every home."
+  },
+  "change": "Replace a per-parcel full scan of all home links with one set of owned parcel identifiers. Ownership, selection-clearing and feature-state replay rules are unchanged.",
+  "regression_checks": {
+    "result": "passed",
+    "tests": 42,
+    "failures": 0,
+    "covers": [
+      "campaign map edits",
+      "address and temporary number visibility",
+      "parcel links"
+    ]
+  },
+  "device_ui_checks": {
+    "tests": 3,
+    "failures": 0,
+    "result_bundle": "/tmp/wolfgrid-farm-perf-build/Logs/Test/Test-WolfGrid-2026.11.04_10-20-41--0500.xcresult",
+    "checks": [
+      "offline opening and rendered number labels after three pans",
+      "online opening and rendered number labels after three pans",
+      "phone radio restoration"
+    ]
+  }
+}

@@ -1199,17 +1199,16 @@ async function fetchAllCampaignRows<T>(
   supabase: ReturnType<typeof createAdminClient>,
   table: string,
   select: string,
-  campaignId: string
+  campaignId: string,
+  linkSources?: string[]
 ): Promise<T[]> {
   const rows: T[] = [];
   const pageSize = 1000;
 
   for (let from = 0; ; from += pageSize) {
-    const { data, error } = await supabase
-      .from(table)
-      .select(select)
-      .eq('campaign_id', campaignId)
-      .range(from, from + pageSize - 1);
+    const query = supabase.from(table).select(select).eq('campaign_id', campaignId);
+    if (linkSources) query.in('link_source', linkSources);
+    const { data, error } = await query.range(from, from + pageSize - 1);
 
     if (error) {
       throw new Error(`Failed to fetch ${table}: ${error.message}`);
@@ -1632,18 +1631,14 @@ async function autoLinkCampaignAddressesFromMemory(params: {
   addresses: CampaignAddressLinkerRow[];
   materializedBuildings: CampaignBuildingLinkerRow[];
   bedrockLinkGeometry: BedrockLinkGeometry;
+  protectedAddressIds: Set<string>;
+  protectedBuildingIds: Set<string>;
   sourceVersion?: string | null;
   timings?: ProvisionTimingRecorder;
 }): Promise<AutoLinkCampaignAddressesResult> {
   const persistedParcels = await (params.timings
     ? params.timings.measure('persisted_parcel_fetch_ms', () => fetchCampaignLinkerParcels(params.supabase, params.campaignId), 'linker')
-    : fetchCampaignLinkerParcels(params.supabase, params.campaignId)).catch((error) => {
-    console.warn('[Provision] Persisted parcel evidence unavailable for in-memory linker:', {
-      campaignId: params.campaignId,
-      message: error instanceof Error ? error.message : String(error),
-    });
-    return [] as CampaignParcelLinkerRow[];
-  });
+    : fetchCampaignLinkerParcels(params.supabase, params.campaignId));
   const parcelsForLinking = persistedParcels.length > 0
     ? persistedParcels
     : params.bedrockLinkGeometry.parcels ?? [];
@@ -1660,23 +1655,26 @@ async function autoLinkCampaignAddressesFromMemory(params: {
       parcels: persistedParcels,
     }))
     : [];
+  const addressesToLink = params.addresses.filter((address) => !params.protectedAddressIds.has(address.id));
   const canonicalLinkResult = params.timings
     ? params.timings.measureSync('canonical_link_build_ms', () => buildCanonicalBuildingLinksFromMemory({
       campaignId: params.campaignId,
-      addresses: params.addresses,
+      addresses: addressesToLink,
       materializedBuildings: params.materializedBuildings,
       sourceBuildings: params.bedrockLinkGeometry.buildings ?? [],
       parcels: parcelsForLinking,
       distanceMeters: AUTO_LINK_DISTANCE_METERS,
+      claimedSingleUnitBuildingIds: params.protectedBuildingIds,
       sourceVersion: params.sourceVersion,
     }), 'linker')
     : buildCanonicalBuildingLinksFromMemory({
     campaignId: params.campaignId,
-    addresses: params.addresses,
+    addresses: addressesToLink,
     materializedBuildings: params.materializedBuildings,
     sourceBuildings: params.bedrockLinkGeometry.buildings ?? [],
     parcels: parcelsForLinking,
     distanceMeters: AUTO_LINK_DISTANCE_METERS,
+    claimedSingleUnitBuildingIds: params.protectedBuildingIds,
     sourceVersion: params.sourceVersion,
   });
   const links = canonicalLinkResult.links;
@@ -1700,8 +1698,8 @@ async function autoLinkCampaignAddressesFromMemory(params: {
   return {
     linked: links.length,
     parcel_linked: parcelAddressLinks.length,
-    skipped_manual: 0,
-    unlinked: Math.max(params.totalAddresses - links.length, 0),
+    skipped_manual: params.protectedAddressIds.size,
+    unlinked: Math.max(params.totalAddresses - links.length - params.protectedAddressIds.size, 0),
     address_orphans: addressOrphans,
     links,
   };
@@ -1711,6 +1709,9 @@ async function autoLinkCampaignAddressesInProcess(params: {
   supabase: ReturnType<typeof createAdminClient>;
   campaignId: string;
   totalAddresses: number;
+  snapshotParcels?: LinkerParcelRow[];
+  protectedAddressIds: Set<string>;
+  protectedBuildingIds: Set<string>;
   sourceVersion?: string | null;
   timings?: ProvisionTimingRecorder;
 }): Promise<AutoLinkCampaignAddressesResult> {
@@ -1728,13 +1729,7 @@ async function autoLinkCampaignAddressesInProcess(params: {
         'id, gers_id, geom, height_m, units_count, is_townhome_row',
         params.campaignId
       ),
-      fetchCampaignLinkerParcels(params.supabase, params.campaignId).catch((error) => {
-        console.warn('[Provision] Parcel linker enrichment unavailable:', {
-          campaignId: params.campaignId,
-          message: error instanceof Error ? error.message : String(error),
-        });
-        return [] as CampaignParcelLinkerRow[];
-      }),
+      fetchCampaignLinkerParcels(params.supabase, params.campaignId),
     ]), 'linker')
     : Promise.all([
     fetchAllCampaignRows<CampaignAddressLinkerRow>(
@@ -1749,30 +1744,28 @@ async function autoLinkCampaignAddressesInProcess(params: {
       'id, gers_id, geom, height_m, units_count, is_townhome_row',
       params.campaignId
     ),
-    fetchCampaignLinkerParcels(params.supabase, params.campaignId).catch((error) => {
-      console.warn('[Provision] Parcel linker enrichment unavailable:', {
-        campaignId: params.campaignId,
-        message: error instanceof Error ? error.message : String(error),
-      });
-      return [] as CampaignParcelLinkerRow[];
-    }),
+    fetchCampaignLinkerParcels(params.supabase, params.campaignId),
   ]));
 
+  const parcelsForLinking = parcelRows.length > 0 ? parcelRows : params.snapshotParcels;
+  const addressesToLink = addresses.filter((address) => !params.protectedAddressIds.has(address.id));
   const canonicalLinkResult = params.timings
     ? params.timings.measureSync('canonical_link_build_ms', () => buildCanonicalBuildingLinksFromPreparedRows({
       campaignId: params.campaignId,
-      addresses,
+      addresses: addressesToLink,
       buildings: prepareBuildingsFromRows(buildingRows),
-      parcels: parcelRows,
+      parcels: parcelsForLinking,
       distanceMeters: AUTO_LINK_DISTANCE_METERS,
+      claimedSingleUnitBuildingIds: params.protectedBuildingIds,
       sourceVersion: params.sourceVersion,
     }), 'linker')
     : buildCanonicalBuildingLinksFromPreparedRows({
     campaignId: params.campaignId,
-    addresses,
+    addresses: addressesToLink,
     buildings: prepareBuildingsFromRows(buildingRows),
-    parcels: parcelRows,
+    parcels: parcelsForLinking,
     distanceMeters: AUTO_LINK_DISTANCE_METERS,
+    claimedSingleUnitBuildingIds: params.protectedBuildingIds,
     sourceVersion: params.sourceVersion,
   });
   const links = canonicalLinkResult.links;
@@ -1807,8 +1800,8 @@ async function autoLinkCampaignAddressesInProcess(params: {
   return {
     linked: links.length,
     parcel_linked: parcelAddressLinks.length,
-    skipped_manual: 0,
-    unlinked: Math.max(params.totalAddresses - links.length, 0),
+    skipped_manual: params.protectedAddressIds.size,
+    unlinked: Math.max(params.totalAddresses - links.length - params.protectedAddressIds.size, 0),
     address_orphans: addressOrphans,
     links,
   };
@@ -2132,6 +2125,18 @@ async function runCampaignPostProcessing(params: {
     };
   }
 
+  const protectedLinks = await fetchAllCampaignRows<{ address_id: string; building_id: string }>(
+    params.supabase,
+    'building_address_links',
+    'address_id, building_id',
+    params.campaignId,
+    ['manual', 'client_auto']
+  );
+  const protectedClaims = {
+    protectedAddressIds: new Set(protectedLinks.map((link) => link.address_id)),
+    protectedBuildingIds: new Set(protectedLinks.map((link) => link.building_id)),
+  };
+
   let inMemoryResult: AutoLinkCampaignAddressesResult | null = null;
   let inProcessError: unknown = null;
 
@@ -2148,6 +2153,7 @@ async function runCampaignPostProcessing(params: {
         addresses: params.campaignAddresses,
         materializedBuildings: params.materializedBuildings,
         bedrockLinkGeometry: params.bedrockLinkGeometry!,
+        ...protectedClaims,
         sourceVersion: linkSourceVersion,
         timings: params.timings,
       }), 'linker')
@@ -2158,28 +2164,38 @@ async function runCampaignPostProcessing(params: {
         addresses: params.campaignAddresses,
         materializedBuildings: params.materializedBuildings,
         bedrockLinkGeometry: params.bedrockLinkGeometry,
+        ...protectedClaims,
         sourceVersion: linkSourceVersion,
-      }));
-
-    const linkedAddressCount = jsonNumber(inMemoryResult.linked);
-    const linkRatio = params.insertedCount > 0 ? linkedAddressCount / params.insertedCount : 0;
-    console.log('[Provision] In-memory S3 footprint linker completed.', {
-      campaignId: params.campaignId,
-      linkedAddressCount,
-      unlinkedAddressCount: jsonNumber(inMemoryResult.unlinked),
-      linkRatio: Number(linkRatio.toFixed(4)),
+      })).catch((error) => {
+      console.warn('[Provision] In-memory linker failed; trying database inputs.', {
+        campaignId: params.campaignId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return null;
     });
 
-    if (linkRatio >= MIN_HYBRID_LINK_RATIO) {
-      return completeWithLinkResult(inMemoryResult, 'in_memory');
+    if (inMemoryResult) {
+      const linkedAddressCount = jsonNumber(inMemoryResult.linked);
+      const resolvedAddressCount = linkedAddressCount + jsonNumber(inMemoryResult.skipped_manual);
+      const linkRatio = params.insertedCount > 0 ? resolvedAddressCount / params.insertedCount : 0;
+      console.log('[Provision] In-memory S3 footprint linker completed.', {
+        campaignId: params.campaignId,
+        linkedAddressCount,
+        unlinkedAddressCount: jsonNumber(inMemoryResult.unlinked),
+        linkRatio: Number(linkRatio.toFixed(4)),
+      });
+
+      if (linkRatio >= MIN_HYBRID_LINK_RATIO) {
+        return completeWithLinkResult(inMemoryResult, 'in_memory');
+      }
+
+      console.warn('[Provision] In-memory S3 footprint linker below quality gate; running in-process DB-row reconciliation.', {
+        campaignId: params.campaignId,
+        linkedAddressCount,
+        totalAddressCount: params.insertedCount,
+        minimumRatio: MIN_HYBRID_LINK_RATIO,
+      });
     }
-
-    console.warn('[Provision] In-memory S3 footprint linker below quality gate; running in-process DB-row reconciliation.', {
-      campaignId: params.campaignId,
-      linkedAddressCount,
-      totalAddressCount: params.insertedCount,
-      minimumRatio: MIN_HYBRID_LINK_RATIO,
-    });
   }
 
   try {
@@ -2188,6 +2204,8 @@ async function runCampaignPostProcessing(params: {
         supabase: params.supabase,
         campaignId: params.campaignId,
         totalAddresses: params.insertedCount,
+        snapshotParcels: params.bedrockLinkGeometry?.parcels,
+        ...protectedClaims,
         sourceVersion: linkSourceVersion,
         timings: params.timings,
       }), 'linker')
@@ -2195,6 +2213,8 @@ async function runCampaignPostProcessing(params: {
         supabase: params.supabase,
         campaignId: params.campaignId,
         totalAddresses: params.insertedCount,
+        snapshotParcels: params.bedrockLinkGeometry?.parcels,
+        ...protectedClaims,
         sourceVersion: linkSourceVersion,
       }));
 
@@ -2450,7 +2470,6 @@ export async function POST(request: NextRequest) {
             addressInsertResult,
             materializedBuildingResult,
             _snapshotMetadataResult,
-            parcelPreparationResult,
           ] = await Promise.all([
             timings.measure('address_insert_ms', async () => {
               if (hasResolvedAddresses) {
@@ -2468,37 +2487,12 @@ export async function POST(request: NextRequest) {
               bedrockLinkGeometry,
             })),
             timings.measure('snapshot_metadata_ms', () => upsertSnapshotMetadata(supabase, campaignId!, snapshot)),
-            timings.measure('parcel_enrichment_ms', () => {
-              if (deferSnapshotParcelPreparation) {
-                return queueSnapshotParcelEnrichment({
-                  supabase,
-                  campaignId: campaignId!,
-                });
-              }
-              if (hasPreparedLinkGeometryParcels || isParcelRegionSupported(regionCode) || hasSnapshotParcelPmtiles) {
-                return prepareProvisionParcels({
-                  supabase,
-                  campaignId: campaignId!,
-                  regionCode,
-                  bedrockLinkGeometry,
-                  snapshotOnly: !hasPreparedLinkGeometryParcels,
-                });
-              }
-              return queueProvisionParcelEnrichment({
-                supabase,
-                campaignId: campaignId!,
-                regionCode,
-              });
-            }),
           ]);
 
           finalAddressCount = addressInsertResult.count;
           campaignLinkerAddresses = addressInsertResult.addresses;
-          const preparedParcelCount = parcelPreparationResult.count;
-          const parcelEnrichmentStatus = parcelPreparationResult.status;
           timings.count('addresses_inserted', finalAddressCount);
           timings.count('buildings_materialized', materializedBuildingResult.buildings.length);
-          timings.count('parcels_inserted', preparedParcelCount);
 
           if (finalAddressCount > 0) {
             await updateCampaignProvision(supabase, campaignId!, {
@@ -2517,12 +2511,54 @@ export async function POST(request: NextRequest) {
             provision_message: 'Map is ready. Building link optimization will continue in the background.',
             provisioned_at: readyAt,
             map_ready_at: readyAt,
-            has_parcels: preparedParcelCount > 0,
             building_link_confidence: buildingLinkConfidence,
             map_mode: mapMode,
-            parcel_enrichment_status: parcelEnrichmentStatus,
+            parcel_enrichment_status: 'processing',
             provision_timings: timings.snapshot(),
           });
+
+          // The first map uses standard pins and can open while parcels are prepared.
+          const parcelPreparationResult = await timings.measure('parcel_enrichment_ms', () => {
+            if (deferSnapshotParcelPreparation) {
+              return queueSnapshotParcelEnrichment({
+                supabase,
+                campaignId: campaignId!,
+              });
+            }
+            if (hasPreparedLinkGeometryParcels || isParcelRegionSupported(regionCode) || hasSnapshotParcelPmtiles) {
+              return prepareProvisionParcels({
+                supabase,
+                campaignId: campaignId!,
+                regionCode,
+                bedrockLinkGeometry,
+                snapshotOnly: !hasPreparedLinkGeometryParcels,
+              });
+            }
+            return queueProvisionParcelEnrichment({
+              supabase,
+              campaignId: campaignId!,
+              regionCode,
+            });
+          }).catch((error): ProvisionParcelPreparationResult => {
+            console.error('[Provision] Parcel preparation failed after map readiness:', { campaignId, error });
+            return {
+              count: 0,
+              status: 'failed',
+              sourceId: null,
+              error: error instanceof Error ? error.message : String(error),
+              shouldRunDeferred: false,
+            };
+          });
+          const preparedParcelCount = parcelPreparationResult.count;
+          const parcelEnrichmentStatus = parcelPreparationResult.status;
+          await updateCampaignProvision(supabase, campaignId!, {
+            has_parcels: preparedParcelCount > 0,
+            parcel_enrichment_status: parcelEnrichmentStatus,
+            parcel_enrichment_error: parcelPreparationResult.error,
+          }).catch((error) => {
+            console.error('[Provision] Failed to update parcel status after map readiness:', { campaignId, error });
+          });
+          timings.count('parcels_inserted', preparedParcelCount);
 
           console.log('[Provision] Static S3 geometry is map-ready; no legacy Gold/Lambda/White Gold fallbacks will run.', {
             cachedBuildingGeoJSONCount,

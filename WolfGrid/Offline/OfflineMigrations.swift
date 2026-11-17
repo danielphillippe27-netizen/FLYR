@@ -725,6 +725,42 @@ enum OfflineMigrations {
             }
         }
 
+        migrator.registerMigration("cached_farm_campaign_link_v1") { db in
+            try db.create(table: "cached_farm_campaign_links") { t in
+                t.column("farm_id", .text).primaryKey()
+                t.column("campaign_id", .text).notNull()
+            }
+        }
+
+        // The server now accepts campaign PMTiles identities for older manual
+        // and reverse-geocoded uploads. Retry only that repaired failure once;
+        // preserve mutation IDs, payloads, revision conflicts and other failures.
+        migrator.registerMigration("retry_tiled_manual_address_uploads_v1") { db in
+            try db.execute(sql: """
+                UPDATE sync_outbox
+                SET status = 'pending', retry_count = 0, retry_after = NULL,
+                    error_message = NULL, dead_lettered_at = NULL
+                WHERE operation = 'create_manual_address'
+                  AND synced_at IS NULL
+                  AND status = 'dead_letter'
+                  AND error_message = 'Linked building not found'
+                  AND json_valid(payload_json)
+                  AND json_extract(payload_json, '$.addressId') IS NOT NULL
+                  AND json_extract(payload_json, '$.buildingId') IS NOT NULL
+                """)
+        }
+
+        migrator.registerMigration("farm_round_status_cache_v1") { db in
+            try db.execute(sql: """
+                CREATE TABLE cached_round_statuses (
+                    campaign_id TEXT NOT NULL, cycle_number INTEGER NOT NULL, address_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY(campaign_id, cycle_number, address_id));
+                CREATE TABLE cached_round_status_snapshots (
+                    campaign_id TEXT NOT NULL, cycle_number INTEGER NOT NULL,
+                    PRIMARY KEY(campaign_id, cycle_number));
+                """)
+        }
         return migrator
     }
 }

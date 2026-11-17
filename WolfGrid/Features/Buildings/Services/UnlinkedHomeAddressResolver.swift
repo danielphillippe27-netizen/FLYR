@@ -150,26 +150,19 @@ final class UnlinkedHomeAddressResolver {
         candidateHouseNumber: String?,
         candidateStreetName: String?,
         candidatePostalCode: String?,
-        candidateFormatted: String?
+        candidateFormatted: String?,
+        candidateUnit: String? = nil
     ) -> Bool {
-        guard let reverseIdentity = normalizedAddressIdentityParts(
-            houseNumber: reverseHouseNumber,
-            streetName: reverseStreetName,
-            postalCode: reversePostalCode,
-            formatted: reverseFormatted
-        ),
-        let candidateIdentity = normalizedAddressIdentityParts(
-            houseNumber: candidateHouseNumber,
-            streetName: candidateStreetName,
-            postalCode: candidatePostalCode,
-            formatted: candidateFormatted
-        ) else {
-            return false
-        }
+        guard let reverseIdentity = AddressMatcher.identity(
+            houseNumber: reverseHouseNumber, streetName: reverseStreetName, formatted: reverseFormatted
+        ), reverseIdentity == AddressMatcher.identity(
+            houseNumber: candidateHouseNumber, streetName: candidateStreetName,
+            formatted: candidateFormatted, unit: candidateUnit
+        ) else { return false }
 
-        guard reverseIdentity.primary == candidateIdentity.primary else { return false }
-        if let reversePostal = reverseIdentity.postalCode,
-           let candidatePostal = candidateIdentity.postalCode {
+        let reversePostal = normalizedPostalCode(reversePostalCode) ?? formattedPostalCode(reverseFormatted)
+        let candidatePostal = normalizedPostalCode(candidatePostalCode) ?? formattedPostalCode(candidateFormatted)
+        if let reversePostal, let candidatePostal {
             return reversePostal == candidatePostal
         }
         return true
@@ -194,57 +187,22 @@ final class UnlinkedHomeAddressResolver {
         formatted: String?,
         unit: String? = nil
     ) -> String? {
-        normalizedAddressIdentityParts(
-            houseNumber: houseNumber,
-            streetName: streetName,
-            postalCode: postalCode,
-            formatted: formatted, unit: unit
-        )?.primary
+        AddressMatcher.identity(houseNumber: houseNumber, streetName: streetName, formatted: formatted, unit: unit)
     }
 
-    private static func normalizedAddressIdentityParts(
-        houseNumber: String?,
-        streetName: String?,
-        postalCode: String?,
-        formatted: String?,
-        unit: String? = nil
-    ) -> NormalizedAddressIdentity? {
-        let parsed = parsedAddressParts(from: formatted)
-        guard let primary = AddressMatcher.identity(
-            houseNumber: houseNumber, streetName: streetName, formatted: formatted, unit: unit
-        ) else { return nil }
-
-        return NormalizedAddressIdentity(
-            primary: primary,
-            postalCode: normalizedPostalCode(postalCode) ?? parsed.postalCode
-        )
-    }
-
-    private static func parsedAddressParts(from formatted: String?) -> (houseNumber: String?, streetName: String?, postalCode: String?) {
-        let trimmed = formatted?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmed.isEmpty else { return (nil, nil, nil) }
-
-        let firstAddressLine = trimmed
-            .split(separator: ",", maxSplits: 1, omittingEmptySubsequences: true)
-            .first
-            .map(String.init) ?? trimmed
-        let tokens = firstAddressLine
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-        let houseNumber = tokens.first.flatMap(normalizedHouseNumber)
-        let streetName = tokens.count > 1
-            ? normalizedStreetName(tokens.dropFirst().joined(separator: " "))
-            : nil
-
-        let postalCandidates = trimmed
+    private static func formattedPostalCode(_ formatted: String?) -> String? {
+        guard let formatted else { return nil }
+        // Keep both halves of a Canadian postal code together when the label
+        // contains a space, even when there is no separate postal code field.
+        if let range = formatted.range(of: #"\b[A-Z]\d[A-Z]\s*\d[A-Z]\d\b"#,
+                                       options: [.regularExpression, .caseInsensitive]) {
+            return normalizedPostalCode(String(formatted[range]))
+        }
+        return formatted
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .map(String.init)
-        let postalCode = postalCandidates
             .reversed()
-            .compactMap(normalizedPostalCode)
+            .compactMap { normalizedPostalCode(String($0)) }
             .first { $0.count >= 4 && $0.count <= 10 && $0.contains(where: \.isNumber) }
-
-        return (houseNumber, streetName, postalCode)
     }
 
     private static func normalizedPostalCode(_ value: String?) -> String? {
@@ -252,23 +210,6 @@ final class UnlinkedHomeAddressResolver {
             .uppercased()
             .filter { $0.isLetter || $0.isNumber }
         return normalized?.isEmpty == false ? normalized : nil
-    }
-
-    private struct NormalizedAddressIdentity {
-        let primary: String
-        let postalCode: String?
-    }
-
-    private static func normalizedHouseNumber(_ value: String?) -> String? {
-        let normalized = value?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .filter { !$0.isWhitespace }
-        return normalized?.isEmpty == false ? normalized : nil
-    }
-
-    private static func normalizedStreetName(_ value: String?) -> String? {
-        AddressMatcher.streetKey(value)
     }
 }
 

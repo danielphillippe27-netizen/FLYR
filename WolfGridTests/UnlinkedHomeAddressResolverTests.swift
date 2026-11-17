@@ -92,6 +92,32 @@ final class UnlinkedHomeAddressResolverTests: XCTestCase {
         )
     }
 
+    func testFormattedCanadianPostalCodeDistinguishesMatchingStreetAddresses() {
+        func matches(_ postalCode: String) -> Bool {
+            UnlinkedHomeAddressResolver.addressesMatch(
+                reverseHouseNumber: nil, reverseStreetName: nil, reversePostalCode: nil,
+                reverseFormatted: "123 Example Road, Exampleville L1C 5Z9",
+                candidateHouseNumber: "123", candidateStreetName: "Example Rd",
+                candidatePostalCode: postalCode, candidateFormatted: "123 Example Rd"
+            )
+        }
+        XCTAssertTrue(matches("L1C5Z9"))
+        XCTAssertFalse(matches("L1C5Z8"))
+    }
+
+    func testManualPlacementDoesNotConfuseSeparateUnitsAtSameAddress() {
+        func matches(_ unit: String) -> Bool {
+            UnlinkedHomeAddressResolver.addressesMatch(
+                reverseHouseNumber: nil, reverseStreetName: nil, reversePostalCode: nil,
+                reverseFormatted: "123 Example Road, Unit 2",
+                candidateHouseNumber: "123", candidateStreetName: "Example Rd",
+                candidatePostalCode: nil, candidateFormatted: "123 Example Rd", candidateUnit: unit
+            )
+        }
+        XCTAssertTrue(matches("2"))
+        XCTAssertFalse(matches("3"))
+    }
+
     func testReverseGeocodeCandidateResolvesExistingCampaignCandidate() {
         let reverseCandidate = makeCandidate(
             id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,

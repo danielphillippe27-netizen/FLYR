@@ -171,6 +171,26 @@ final class AutomaticBuildingLocationTests: XCTestCase {
         }
     }
 
+    func testReopeningBuildingUnitsFindsSavedRowsWithoutDownloadedMapData() async throws {
+        let repository = CampaignRepository(dbQueue: try await makeQueue())
+        let first = UUID(), second = UUID()
+        let rows = [(first, "campaign", "Building", "116 Cove Road Unit 102"),
+                    (second, "campaign", "Building", "116 Cove Road Unit PH1"),
+                    (UUID(), "campaign", "Building", "116 Cove Road"),
+                    (UUID(), "other-campaign", "Building", "116 Cove Road Unit 103"),
+                    (UUID(), "campaign", "other-building", "118 Cove Road Unit 104")]
+        for (id, campaign, building, address) in rows {
+            let input = ManualAddressCreateInput(coordinate: .init(latitude: 43.9, longitude: -78.7),
+                formatted: address, houseNumber: "116", streetName: "Cove Road",
+                locality: nil, region: nil, postalCode: nil, country: nil,
+                buildingId: building, addressProvenance: "manual_unit")
+            try await repository.persistManualAddressLocally(campaignId: campaign, addressId: id, input: input)
+        }
+
+        let reopened = await repository.cachedBuildingUnitFeatures(campaignId: "CAMPAIGN", buildingIds: ["building"])
+        XCTAssertEqual(Set(reopened.compactMap { $0.id.flatMap(UUID.init(uuidString:)) }), [first, second])
+    }
+
     func testLocationLinkAndCreationAreCommittedTogetherAndSurviveRefresh() async throws {
         let queue = try await makeQueue()
         let repository = CampaignRepository(dbQueue: queue)
