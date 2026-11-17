@@ -333,10 +333,10 @@ struct MapDrawingMapRepresentable: UIViewRepresentable {
             }
             let polygon = Polygon([ring])
             var annotation = PolygonAnnotation(polygon: polygon)
-            let red = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
-            annotation.fillColor = StyleColor(red.withAlphaComponent(0.18))
+            let outline = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+            annotation.fillColor = StyleColor(outline.withAlphaComponent(0.18))
             annotation.fillOpacity = 1.0
-            annotation.fillOutlineColor = StyleColor(red)
+            annotation.fillOutlineColor = StyleColor(outline)
             basePolygonAnnotationManager?.annotations = [annotation]
         }
 

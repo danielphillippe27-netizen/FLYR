@@ -1020,6 +1020,55 @@ final class CampaignsAPI {
         print("✅ [API] Updated campaign \(campaignId) status to \(status.rawValue)")
     }
 
+    func snapRoadPoints(_ vertices: [CLLocationCoordinate2D]) async throws -> [CLLocationCoordinate2D] {
+        struct Request: Encodable { let points: [[Double]] }
+        struct Response: Decodable { let points: [[Double]] }
+        var request = URLRequest(
+            url: Config.backendAPIURL.appendingPathComponent("api/campaigns/boundary-preview"),
+            timeoutInterval: 15
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let session = try await client.auth.session
+        request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONEncoder().encode(Request(points: vertices.map { [$0.longitude, $0.latitude] }))
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        let points = try JSONDecoder().decode(Response.self, from: data).points
+        guard points.count == vertices.count, points.allSatisfy({ $0.count == 2 }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return points.map { CLLocationCoordinate2D(latitude: $0[1], longitude: $0[0]) }
+    }
+
+    func previewRoadBoundary(_ vertices: [CLLocationCoordinate2D]) async throws -> [CLLocationCoordinate2D]? {
+        struct Polygon: Codable {
+            var type = "Polygon"
+            let coordinates: [[[Double]]]
+        }
+        struct PreviewRequest: Encodable { let polygon: Polygon }
+        struct PreviewResponse: Decodable { let polygon: Polygon? }
+
+        let url = Config.backendAPIURL.appendingPathComponent("api/campaigns/boundary-preview")
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let session = try await client.auth.session
+        request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        let ring = vertices.map { [$0.longitude, $0.latitude] }
+        request.httpBody = try JSONEncoder().encode(PreviewRequest(polygon: Polygon(coordinates: [ring])))
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(PreviewResponse.self, from: data).polygon?.coordinates.first?.compactMap {
+            guard $0.count == 2 else { return nil }
+            return CLLocationCoordinate2D(latitude: $0[1], longitude: $0[0])
+        }
+    }
+
     private func archiveCampaignThroughBackend(campaignId: UUID) async throws {
         let url = Config.backendAPIURL
             .appendingPathComponent("api")

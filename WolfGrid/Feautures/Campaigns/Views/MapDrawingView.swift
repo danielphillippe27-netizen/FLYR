@@ -8,6 +8,17 @@ struct MapDrawingView: View {
 
     @AppStorage("stormMapsEnabled") private var stormMapsEnabled = false
     @State private var showStorms = false
+    @State private var processedVertices: [CLLocationCoordinate2D] = []
+    @State private var snapError: String?
+    @State private var isCreating = false
+
+    private var snapping: Bool { polygonVertices != processedVertices }
+
+    private var closedBoundary: [CLLocationCoordinate2D] {
+        guard let first = polygonVertices.first, first != polygonVertices.last else { return polygonVertices }
+        return polygonVertices + [first]
+    }
+
     @EnvironmentObject private var uiState: AppUIState
     @State private var polygonVertices: [CLLocationCoordinate2D] = []
     @State private var useSatellite: Bool = true
@@ -42,9 +53,6 @@ struct MapDrawingView: View {
         self.showsBottomInstructions = showsBottomInstructions
     }
 
-    /// Distance in meters within which a tap is considered "on the first point" to close the polygon.
-    private static let closePolygonDistanceMeters: CLLocationDistance = 25
-
     private static let fallbackCenter = CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194)
 
     private var mapCenter: CLLocationCoordinate2D {
@@ -71,12 +79,12 @@ struct MapDrawingView: View {
                     polygonVertices: polygonVertices,
                     useDarkStyle: colorScheme == .dark,
                     useSatellite: useSatellite,
-                    isDrawingEnabled: isDrawingEnabled,
+                    isDrawingEnabled: isDrawingEnabled && !isCreating,
                     cameraFocusCoordinate: searchedCenter,
                     cameraFocusID: cameraFocusID,
                     onTap: handleTap,
                     onMoveVertex: { index, newCoord in
-                        guard index >= 0, index < polygonVertices.count else { return }
+                        guard !isCreating, index >= 0, index < polygonVertices.count else { return }
                         var updated = polygonVertices
                         updated[index] = newCoord
                         polygonVertices = updated
@@ -117,6 +125,27 @@ struct MapDrawingView: View {
                     Spacer()
                     bottomBar
                 }
+            }
+        }
+        .task(id: polygonVertices) {
+            let original = polygonVertices
+            guard !original.isEmpty else {
+                processedVertices = []
+                snapError = nil
+                return
+            }
+            guard original != processedVertices else { return }
+            snapError = nil
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                let snapped = try await CampaignsAPI.shared.snapRoadPoints(original)
+                guard !Task.isCancelled, polygonVertices == original else { return }
+                processedVertices = snapped
+                polygonVertices = snapped
+            } catch {
+                guard !Task.isCancelled, polygonVertices == original else { return }
+                processedVertices = original
+                snapError = "Road snapping is unavailable. Move a point to retry."
             }
         }
         .fullScreenCover(isPresented: $showStorms) {
@@ -160,7 +189,7 @@ struct MapDrawingView: View {
                 title: "Clear",
                 systemImage: "trash",
                 isSelected: false,
-                isEnabled: !polygonVertices.isEmpty
+                isEnabled: !isCreating && !polygonVertices.isEmpty
             ) {
                 polygonVertices.removeAll()
             }
@@ -245,15 +274,15 @@ struct MapDrawingView: View {
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 12) {
             if showsBottomInstructions {
-                Text(bottomInstructionText)
+                Text(snapError ?? "Tap beside an edge to add a point. Drag points to adjust. Points snap to nearby roads.")
                     .font(.flyrSubheadline)
                     .foregroundStyle(.primary.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            if let onCreateCampaign = onCreateCampaign {
+            if snapping { ProgressView("Snapping to road…") }
+            if let onCreateCampaign {
                 Button {
-                    confirmAndCreateCampaign(trigger: onCreateCampaign)
+                    createCampaign(trigger: onCreateCampaign)
                 } label: {
                     Text("Create Campaign")
                         .font(.flyrSubheadline.weight(.semibold))
@@ -261,60 +290,40 @@ struct MapDrawingView: View {
                         .frame(height: 50)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(polygonVertices.count < 3)
+                .disabled(polygonVertices.count < 3 || snapping || isCreating)
             }
         }
         .padding(16)
         .background(.ultraThinMaterial)
     }
 
-    private var bottomInstructionText: String {
-        return isDrawingEnabled
-            ? "Tap map to add points. Drag a red point to move it. Tap first point again to close polygon."
-            : "Move the map, search an area, or tap Draw to continue outlining."
-    }
-
     private func handleTap(_ coord: CLLocationCoordinate2D) {
-        if polygonVertices.count >= 3 {
-            let first = polygonVertices[0]
-            let firstLocation = CLLocation(latitude: first.latitude, longitude: first.longitude)
-            let tapLocation = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
-            if tapLocation.distance(from: firstLocation) <= Self.closePolygonDistanceMeters {
-                finishPolygon()
+        guard !isCreating else { return }
+        if polygonVertices.count >= 3, let first = polygonVertices.first {
+            // The map forwards the exact first coordinate only when its marker is tapped.
+            if coord.latitude == first.latitude && coord.longitude == first.longitude {
+                guard !snapping else { return }
+                if let onCreateCampaign {
+                    createCampaign(trigger: onCreateCampaign)
+                } else {
+                    onPolygonDone(closedBoundary)
+                    if dismissOnPolygonDone { dismiss() }
+                }
                 return
             }
         }
-        polygonVertices.append(coord)
+        let insertionIndex = CampaignBoundaryInsertion.index(for: coord, in: polygonVertices)
+        polygonVertices.insert(coord, at: insertionIndex)
         HapticManager.light()
     }
 
-    /// Build closed ring and call onPolygonDone, then dismiss.
-    private func finishPolygon() {
-        guard polygonVertices.count >= 3 else { return }
-        var closed = polygonVertices
-        if closed.first != closed.last, let first = closed.first {
-            closed.append(first)
-        }
-        polygonVertices = closed
-        HapticManager.success()
-        onPolygonDone(closed)
-        if dismissOnPolygonDone {
-            dismiss()
-        }
-    }
-
-    /// Build closed ring, call onCreateCampaign, then dismiss (for "Create Campaign" from drawing screen).
-    private func confirmAndCreateCampaign(trigger: ([CLLocationCoordinate2D]) -> Void) {
-        guard polygonVertices.count >= 3 else { return }
-        var closed = polygonVertices
-        if closed.first != closed.last, let first = closed.first {
-            closed.append(first)
-        }
+    private func createCampaign(trigger: ([CLLocationCoordinate2D]) -> Void) {
+        guard polygonVertices.count >= 3, !snapping, !isCreating else { return }
+        isCreating = true
         HapticManager.medium()
-        trigger(closed)
-        if dismissOnCreateCampaign {
-            dismiss()
-        }
+        trigger(closedBoundary)
+        if dismissOnCreateCampaign { dismiss() }
+        isCreating = false
     }
 
     private func focusMap(on coordinate: CLLocationCoordinate2D, label: String) {
