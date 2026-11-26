@@ -21434,7 +21434,7 @@ struct LocationCardView: View {
             if let address = editableAddress {
                 let contact = dataService.buildingData.primaryResident
                 FieldAppointmentBookingButton(contactID: contact?.id, contactName: contact?.fullName,
-                    campaignID: campaignId, addressID: address.id)
+                    campaignID: campaignId, addressID: address.id, sessionID: sessionId)
                 if let contact { FieldRoofingSaleButton(contactID: contact.id) }
             }
             if !canonicalAppointmentBooking { appointmentSchedulingRow }

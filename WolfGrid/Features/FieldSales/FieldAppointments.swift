@@ -118,10 +118,10 @@ enum FieldAppointments {
         )).execute().value
     }
 
-    static func options(_ workspace: UUID, search: String = "") async throws -> FieldAppointmentOptions {
-        struct Params: Encodable { let p_workspace: UUID; let p_search: String }
+    static func options(_ workspace: UUID, search: String = "", address: UUID? = nil) async throws -> FieldAppointmentOptions {
+        struct Params: Encodable { let p_workspace: UUID; let p_search: String; let p_address: UUID? }
         return try await SupabaseManager.shared.client.rpc("field_appointment_options",
-            params: Params(p_workspace: workspace, p_search: search)).execute().value
+            params: Params(p_workspace: workspace, p_search: search, p_address: address)).execute().value
     }
 
     static func alerts(_ workspace: UUID) async throws -> [FieldAppointmentAlert] {
@@ -161,6 +161,7 @@ enum FieldAppointments {
             p_workspace: mutation.workspace, p_action: mutation.action, p_data: mutation.data
         )).execute().value
         if result.conflict == true { throw Failure.conflict }
+        NotificationCenter.default.post(name: .fieldSalesChanged, object: nil)
     }
 
     @MainActor
@@ -186,6 +187,7 @@ struct FieldAppointmentBookingButton: View {
     var contactName: String?
     var campaignID: UUID?
     var addressID: UUID?
+    var sessionID: UUID?
     var initialDate: Date?
     var onSaved: (() -> Void)?
 
@@ -195,7 +197,7 @@ struct FieldAppointmentBookingButton: View {
     @State private var open = false
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if gate?.can_write == true, let user = auth.user?.id, let workspaceID = workspace.workspaceId {
                 Button { open = true } label: {
                     Label("Book appointment", systemImage: "calendar.badge.plus").frame(minHeight: 44)
@@ -203,7 +205,7 @@ struct FieldAppointmentBookingButton: View {
                 .sheet(isPresented: $open) {
                     FieldAppointmentBooking(user: user, workspace: workspaceID,
                         contactID: contactID, contactName: contactName, campaignID: campaignID,
-                        addressID: addressID, initialDate: initialDate, onSaved: onSaved)
+                        addressID: addressID, sessionID: sessionID, initialDate: initialDate, onSaved: onSaved)
                 }
             }
         }
@@ -216,13 +218,22 @@ struct FieldAppointmentBookingButton: View {
     }
 }
 
+private enum RoofingAppointmentType: String, CaseIterable {
+    case inspection = "Inspection"
+    case estimate = "Estimate"
+    case followUp = "Follow-up"
+}
+
 private struct FieldAppointmentBooking: View {
+    @State private var showType: Bool?
+    @State private var appointmentType = RoofingAppointmentType.inspection
     let user: UUID
     let workspace: UUID
     let contactID: UUID?
     let contactName: String?
     let campaignID: UUID?
     let addressID: UUID?
+    let sessionID: UUID?
     let onSaved: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var chosenContact: UUID?
@@ -241,12 +252,13 @@ private struct FieldAppointmentBooking: View {
     @State private var pendingMutation: FieldAppointmentMutation?
 
     init(user: UUID, workspace: UUID, contactID: UUID?, contactName: String?, campaignID: UUID?,
-         addressID: UUID?, initialDate: Date?, onSaved: (() -> Void)?) {
+         addressID: UUID?, sessionID: UUID?, initialDate: Date?, onSaved: (() -> Void)?) {
         self.user = user
         self.workspace = workspace
         self.contactID = contactID
         self.contactName = contactName
         self.campaignID = campaignID
+        self.sessionID = sessionID
         self.addressID = addressID
         self.onSaved = onSaved
         _chosenContact = State(initialValue: contactID)
@@ -273,6 +285,11 @@ private struct FieldAppointmentBooking: View {
                         }
                     }
                 }
+                if showType == true {
+                    Picker("Appointment type", selection: $appointmentType) {
+                        ForEach(RoofingAppointmentType.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                }
                 DatePicker("Date and time", selection: $date)
                 if (options?.representatives.count ?? 0) > 1 {
                     Picker("Assign closer", selection: $assignee) {
@@ -289,18 +306,26 @@ private struct FieldAppointmentBooking: View {
                 if let error { Text(error).foregroundStyle(.red) }
                 if result == nil {
                     Button(busy ? "Saving…" : "Save appointment") { Task { await save() } }
-                        .disabled(busy || (newContact ? newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : chosenContact == nil))
+                        .disabled(busy || showType == nil || (newContact ? newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : chosenContact == nil))
                 }
             }
             .navigationTitle("Book appointment")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() }.disabled(busy) } }
             .task { await loadOptions() }
+            .task(id: workspace) {
+                if NetworkMonitor.shared.isOnline {
+                    let setting = try? await FieldSalesWorkspaceSetting.load(user: user, workspace: workspace)
+                    if !Task.isCancelled { showType = setting?.offersRoofingTypes == true }
+                } else {
+                    showType = FieldSalesWorkspaceSetting.cachedRoofingTypes(user: user, workspace: workspace)
+                }
+            }
         }
     }
 
     private func loadOptions() async {
         guard NetworkMonitor.shared.isOnline else { return }
-        do { options = try await FieldAppointments.options(workspace, search: search) }
+        do { options = try await FieldAppointments.options(workspace, search: search, address: addressID) }
         catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
@@ -319,13 +344,20 @@ private struct FieldAppointmentBooking: View {
             fields["new_contact_name"] = newName
             fields["new_contact_phone"] = newPhone
         }
+        if showType == true { fields["appointment_type"] = appointmentType.rawValue }
         fields["assignee_id"] = assignee?.uuidString
         fields["campaign_id"] = campaignID?.uuidString
         fields["campaign_address_id"] = addressID?.uuidString
+        fields["source_session_id"] = sessionID?.uuidString
         if let previous = pendingMutation,
-           previous.data.filter({ $0.key != "id" && $0.key != "request_id" }) == fields {
+           previous.data.filter({ $0.key != "id" && $0.key != "request_id" && $0.key != "recorded_at" }) == fields {
             fields = previous.data
         } else {
+            if sessionID != nil {
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                fields["recorded_at"] = formatter.string(from: Date())
+            }
             fields["id"] = UUID().uuidString
             fields["request_id"] = UUID().uuidString
         }
@@ -486,6 +518,7 @@ struct FieldAppointmentDetailView: View {
             if let item {
                 Section {
                     LabeledContent("Contact", value: item.contact_name)
+                    LabeledContent("Appointment type", value: item.appointment_type)
                     LabeledContent("Status", value: item.statusLabel)
                     if let setter = item.setter_name { LabeledContent("Booked by", value: setter) }
                     if let assignee = item.assignee_name { LabeledContent("Assigned to", value: assignee) }

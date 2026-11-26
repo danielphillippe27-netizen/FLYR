@@ -64,7 +64,7 @@ private struct FieldSalesVisibleContent<Content: View>: View {
     @Environment(\.scenePhase) private var scene
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if enabled { content() }
         }
         .task(id: revision) {

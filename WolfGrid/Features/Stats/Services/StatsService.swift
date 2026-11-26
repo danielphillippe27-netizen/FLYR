@@ -97,10 +97,10 @@ actor StatsService {
 
     private func mergedWithLiveLeadAndAppointmentCounts(_ stats: UserStats, userID: UUID) async throws -> UserStats {
         async let liveLeadCount = fetchLiveLeadCount(userID: userID)
-        async let liveAppointmentCount = fetchLiveAppointmentCount(userID: userID)
+        async let appointmentCount = fetchAppointmentCount(userID: userID, stored: stats.appointments)
 
         let resolvedLeads = max(stats.leads_created, try await liveLeadCount)
-        let resolvedAppointments = max(stats.appointments, try await liveAppointmentCount)
+        let resolvedAppointments = try await appointmentCount
         let resolvedLeadRate = stats.conversations > 0
             ? Double(resolvedLeads) / Double(stats.conversations)
             : stats.conversation_lead_rate
@@ -169,7 +169,12 @@ actor StatsService {
         }
     }
 
-    private func fetchLiveAppointmentCount(userID: UUID) async throws -> Int {
+    private func fetchAppointmentCount(userID: UUID, stored: Int) async throws -> Int {
+        struct BookingStatsParams: Encodable { let p_user: UUID }
+        if let count: Int = try? await client.rpc("field_sales_personal_booking_count",
+            params: BookingStatsParams(p_user: userID)).execute().value {
+            return count
+        }
         let cachedContacts = await ContactRepository.shared.fetchContacts(userId: userID)
             .filter { StatsLiveCountPolicy.isFieldLead(leadKind: $0.leadKind) }
         let cachedContactIds = Set(cachedContacts.map(\.id))
@@ -195,15 +200,15 @@ actor StatsService {
             let remoteAppointmentKeys = Set(remoteActivities.map {
                 appointmentKey(contactId: $0.contactId, timestamp: $0.timestamp, note: $0.note)
             })
-            return StatsLiveCountPolicy.resolvedCount(
+            return max(stored, StatsLiveCountPolicy.resolvedCount(
                 remoteKeys: remoteAppointmentKeys,
                 cachedKeys: cachedAppointmentKeys
-            )
+            ))
         } catch {
-            return StatsLiveCountPolicy.resolvedCount(
+            return max(stored, StatsLiveCountPolicy.resolvedCount(
                 remoteKeys: nil,
                 cachedKeys: cachedAppointmentKeys
-            )
+            ))
         }
     }
 

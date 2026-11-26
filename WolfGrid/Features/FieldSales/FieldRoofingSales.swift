@@ -68,7 +68,7 @@ struct FieldRoofingSaleButton: View {
     @State private var recordedID: UUID?
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if available, let space = workspace.workspaceId {
                 Button("Record sale") { recording = true }.frame(minHeight: 44)
                     .sheet(isPresented: $recording) {

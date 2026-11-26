@@ -1,35 +1,54 @@
 import SwiftUI
 import Supabase
 
+struct FieldSalesWorkspaceSetting: Decodable {
+    let enabled: Bool
+    let can_manage: Bool
+    let needs_setup: Bool
+    let roofing_default: Bool
+
+    var offersRoofingTypes: Bool { enabled && roofing_default }
+
+    private static func cacheKey(user: UUID, workspace: UUID) -> String {
+        "roofingAppointmentTypes.\(user).\(workspace)"
+    }
+
+    static func cachedRoofingTypes(user: UUID, workspace: UUID) -> Bool {
+        UserDefaults.standard.bool(forKey: cacheKey(user: user, workspace: workspace))
+    }
+
+    static func load(user: UUID, workspace: UUID, enabled: Bool? = nil) async throws -> Self {
+        struct Params: Encodable {
+            let p_workspace: UUID
+            let p_enabled: Bool?
+        }
+        let setting: Self = try await SupabaseManager.shared.client.rpc("field_sales_workspace_command",
+            params: Params(p_workspace: workspace, p_enabled: enabled)).execute().value
+        try Task.checkCancellation()
+        UserDefaults.standard.set(setting.offersRoofingTypes, forKey: cacheKey(user: user, workspace: workspace))
+        return setting
+    }
+}
+
 struct FieldSalesWorkspaceSettings: View {
     @ObservedObject private var context = WorkspaceContext.shared
     @ObservedObject private var auth = AuthManager.shared
 
     var body: some View {
         if let workspace = context.workspaceId, let user = auth.user?.id {
-            FieldSalesWorkspaceSettingContent(workspace: workspace).id("\(user):\(workspace)")
+            FieldSalesWorkspaceSettingContent(user: user, workspace: workspace).id("\(user):\(workspace)")
         }
     }
 }
 
 private struct FieldSalesWorkspaceSettingContent: View {
+    let user: UUID
     let workspace: UUID
     @Environment(\.scenePhase) private var scene
-    @State private var setting: Setting?
+    @State private var setting: FieldSalesWorkspaceSetting?
     @State private var saving = false
     @State private var requestID = UUID()
     @State private var error: String?
-
-    private struct Setting: Decodable {
-        let enabled: Bool
-        let can_manage: Bool
-        let needs_setup: Bool
-    }
-
-    private struct Params: Encodable {
-        let p_workspace: UUID
-        var p_enabled: Bool?
-    }
 
     var body: some View {
         Section("Workspace features") {
@@ -73,9 +92,7 @@ private struct FieldSalesWorkspaceSettingContent: View {
         defer { if isSaving { saving = false } }
         error = nil
         do {
-            let updated: Setting = try await SupabaseManager.shared.client
-                .rpc("field_sales_workspace_command", params: Params(p_workspace: workspace, p_enabled: enabled))
-                .execute().value
+            let updated = try await FieldSalesWorkspaceSetting.load(user: user, workspace: workspace, enabled: enabled)
             guard requestID == request, !Task.isCancelled else { return }
             setting = updated
             if isSaving { NotificationCenter.default.post(name: .fieldSalesChanged, object: nil) }
@@ -122,7 +139,7 @@ private struct FieldSessionSalesContent: View {
     }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if let summary, summary.enabled {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Session Sales").font(.headline)
